@@ -1,6 +1,6 @@
 # 개인정보처리방침 (Privacy Policy)
 
-최종 업데이트: 2026-03-03
+최종 업데이트: 2026-10-17
 
 본 개인정보처리방침은 Chrome 확장 프로그램 **Kidsnote Album Downloader**(이하 "확장 프로그램")의 데이터 처리 방식에 대해 설명합니다.
 
@@ -31,7 +31,7 @@
 - `tabs`: 현재 활성 탭의 키즈노트 페이지 확인 및 연결
 - `downloads`: 파일 다운로드 실행
 - `storage`: 상태/로그/설정의 로컬 저장
-- `host permissions (kidsnote.com, kakaocdn.net)`: 키즈노트 콘텐츠 조회 및 미디어 다운로드
+- `host permissions (kidsnote.com, kakaocdn.net, up-kids-kage.kakao.com)`: 키즈노트 콘텐츠 조회 및 미디어 다운로드. `kakao.com`에서는 원본 미디어 호스트인 `up-kids-kage.kakao.com`에만 접근합니다.
 
 ## 5. 데이터 보관
 
