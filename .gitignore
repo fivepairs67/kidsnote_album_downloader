@@ -1,0 +1,17 @@
+*.zip
+*.crx
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+.env
+.env.*
+kakaopay-qr.png
+**/output/
+**/retry-proof/
+**/preview-*.png
+node_modules/
+__pycache__/
+.DS_Store
+Thumbs.db

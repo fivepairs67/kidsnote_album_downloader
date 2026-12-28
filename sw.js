@@ -1,17 +1,16 @@
+import { codeOf, groupFailures, serverOf, isDnsHost, kindName } from './diagnostics.js';
 // MV3 service worker
+import { read, write, remove, list, fingerprint } from './ledger.js';
+import { validatePeriod } from './period.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let stopRequested = false;
 let downloadRunning = false;
-let progressTextMemory = '';
-let finalReportMemory = '';
-
-const ALLOWED_DOWNLOAD_HOST_SUFFIXES = ['kidsnote.com', 'kakaocdn.net'];
 
 function sanitizeSegment(s, maxLen = 80) {
   // Make a filesystem-safe segment across platforms (esp. Windows downloads).
-  let out = (s || '')
+  let out = String(s || '')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/[\u0000-\u001F\u007F]/g, '')
     .replace(/\s+/g, ' ')
@@ -19,49 +18,23 @@ function sanitizeSegment(s, maxLen = 80) {
   // Windows disallows trailing dot/space
   out = out.replace(/[\.\s]+$/g, '');
   if (!out) out = 'untitled';
-  return out.slice(0, maxLen);
+  out = out.slice(0, maxLen).replace(/[.\s]+$/, '');
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(out)) return '_' + out;
+  return out || 'untitled';
 }
 
-async function getStored(key, fallback) {
-  const obj = await chrome.storage.local.get([key]);
-  return obj[key] ?? fallback;
-}
 
-async function setStored(key, value) {
-  await chrome.storage.local.set({ [key]: value });
-}
-
-async function setSessionStored(key, value) {
-  if (!chrome.storage?.session) return;
-  await chrome.storage.session.set({ [key]: value });
-}
-
-async function setDownloadRunning(value) {
-  downloadRunning = !!value;
-  if (chrome.storage?.session) {
-    await setSessionStored('downloadRunning', downloadRunning);
-    return;
-  }
-  await setStored('downloadRunning', downloadRunning);
-}
-
-function fmtElapsed(ms) {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  const ss = String(s % 60).padStart(2, '0');
-  return `${m}:${ss}`;
-}
-
-async function setProgress(text) {
-  progressTextMemory = text || '';
-  if (!chrome.storage?.session) return;
-  await setSessionStored('progressText', progressTextMemory);
-}
-
-async function setFinalReport(text) {
-  finalReportMemory = text || '';
-  if (!chrome.storage?.session) return;
-  await setSessionStored('finalReport', finalReportMemory);
+async function badge(phase) {
+  const [text, color, message] = ({
+    running: ['↓', '#5141ce', '다운로드 중'], done: ['✓', '#067455', '다운로드 완료'],
+    stopped: ['Ⅱ', '#975005', '다운로드 중단'], pending: ['Ⅱ', '#975005', '이어받기 필요'],
+    partial: ['!', '#ac5200', '일부 파일 저장 실패'], error: ['!', '#b32e3a', '다운로드 미완료']
+  })[phase] || ['', '#5141ce', ''];
+  await Promise.all([
+    chrome.action.setBadgeBackgroundColor({color}),
+    chrome.action.setBadgeText({text}),
+    chrome.action.setTitle({title: 'Kidsnote Downloader' + (message ? ' · ' + message : '')})
+  ]).catch(() => {}); // Badge failures must not interrupt a download.
 }
 
 function makeDataUrl(mime, text) {
@@ -71,88 +44,52 @@ function makeDataUrl(mime, text) {
   return `data:${mime};charset=utf-8,${enc}`;
 }
 
-async function downloadTextFile(filename, text) {
-  const url = makeDataUrl('text/plain', text ?? '');
-  return chrome.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
-}
-
-async function safeDownload(opName, context, fn, retryFn) {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (e) {
-    const msg = String(e?.message || e);
-    const ctx = context ? `\n${context}` : '';
-
-    // Retry once with a fallback filename if it's an Invalid filename error.
-    if (retryFn && /Invalid filename/i.test(msg)) {
-      try {
-        await setProgress(`⚠️ ${opName} 파일명 문제로 재시도 중…${ctx}`);
-        const v = await retryFn();
-        return { ok: true, value: v, retried: true };
-      } catch (e2) {
-        const msg2 = String(e2?.message || e2);
-        await setProgress(`❌ ${opName} 실패: ${msg2}${ctx}`);
-        return { ok: false, error: msg2 };
-      }
-    }
-
-    await setProgress(`❌ ${opName} 실패: ${msg}${ctx}`);
-    return { ok: false, error: msg };
+// Only callers iterating attachment fields of a verified list response may use this.
+function checkedAttachmentUrl(raw) {
+  if (raw == null || raw === '') throw new Error('ATTACHMENT_URL_MISSING');
+  if (typeof raw === 'string' && /^http:\/\//i.test(raw)) throw new Error('ATTACHMENT_URL_SCHEME');
+  if (typeof raw !== 'string' || !/^https:\/\//i.test(raw) || /[\\\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error('INVALID_ATTACHMENT_URL');
   }
-}
-
-async function downloadUrl(filename, url) {
-  assertAllowedDownloadUrl(url);
-  return chrome.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
-}
-
-function hostMatchesSuffix(hostname, suffix) {
-  return hostname === suffix || hostname.endsWith(`.${suffix}`);
-}
-
-function assertAllowedDownloadUrl(rawUrl) {
-  let u;
+  let url;
   try {
-    u = new URL(rawUrl);
+    url = new URL(raw);
   } catch {
-    throw new Error('INVALID_DOWNLOAD_URL');
+    throw new Error('INVALID_ATTACHMENT_URL');
   }
-  if (u.protocol !== 'https:') {
-    throw new Error('UNSAFE_URL_SCHEME');
-  }
-  const host = (u.hostname || '').toLowerCase();
-  const ok = ALLOWED_DOWNLOAD_HOST_SUFFIXES.some((suffix) => hostMatchesSuffix(host, suffix));
-  if (!ok) {
-    throw new Error(`UNALLOWED_DOWNLOAD_HOST:${host}`);
-  }
+
+  // URL normalizes alternative IPv4 spellings. Require a DNS name, never a literal IP.
+  if (url.protocol !== 'https:') throw new Error('ATTACHMENT_URL_SCHEME');
+  if (url.username || url.password) throw new Error('ATTACHMENT_URL_CREDENTIALS');
+  if (url.port) throw new Error('ATTACHMENT_URL_PORT');
+  if (!isDnsHost(url.hostname)) throw new Error('ATTACHMENT_URL_HOST');
+  return url.href;
 }
 
-async function getAlbumApiInfo(tabId) {
-  const res = await chrome.tabs.sendMessage(tabId, { kind: 'GET_ALBUM_API_INFO' });
-  if (!res?.ok || !res.info?.baseUrl) throw new Error('CANT_DETECT_ALBUM_API');
-  return res.info; // {childId, baseUrl, sampleUrl, defaultQuery}
+async function selectionInfo(tabId, mode) {
+  const kind = mode === 'album' ? 'GET_ALBUM_API_INFO' : 'GET_REPORT_API_INFO';
+  const result = await chrome.tabs.sendMessage(tabId, { kind });
+  if (!result?.ok || !result.info?.baseUrl) throw new Error(result?.error || 'CONTENT_SCRIPT_NOT_READY');
+  return result.info;
 }
 
-async function fetchAlbumsJsonViaTab(tabId, url) {
-  const res = await chrome.tabs.sendMessage(tabId, { kind: 'FETCH_ALBUMS_PAGE', url });
-  if (!res?.ok) throw new Error(res?.status ? `HTTP_${res.status}` : (res?.error || 'FETCH_FAILED'));
-  return res.json;
+function selectionKey(info) {
+  return fingerprint([info.account, info.childId, info.enrollmentId]);
 }
 
-async function getReportApiInfo(tabId) {
-  const res = await chrome.tabs.sendMessage(tabId, { kind: 'GET_REPORT_API_INFO' });
-  if (!res?.ok || !res.info?.baseUrl) throw new Error('CANT_DETECT_REPORT_API');
-  return res.info; // {childId, baseUrl, sampleUrl, defaultQuery}
-}
-
-async function fetchReportsJsonViaTab(tabId, url) {
-  const res = await chrome.tabs.sendMessage(tabId, { kind: 'FETCH_REPORTS_PAGE', url });
-  if (!res?.ok) throw new Error(res?.status ? `HTTP_${res.status}` : (res?.error || 'FETCH_FAILED'));
-  return res.json;
-}
-
-function pickBestVideoUrl(v) {
-  return v?.high || v?.low || null;
+// The tab supplies selection and filters. Only the worker reads the attachment list.
+async function fetchListPage(url, enrollmentId) {
+  const headers = enrollmentId == null ? {} : { 'X-ENROLLMENT': enrollmentId };
+  const response = await fetch(url, {
+    credentials: 'include',
+    redirect: 'error',
+    cache: 'no-store',
+    headers
+  });
+  if (!response.ok) throw new Error('HTTP_' + response.status);
+  const page = await response.json().catch(() => { throw new Error('INVALID_JSON_RESPONSE'); });
+  if (!Array.isArray(page?.results)) throw new Error('INVALID_LIST_RESPONSE');
+  return page;
 }
 
 function pickBestImageUrl(img) {
@@ -160,246 +97,27 @@ function pickBestImageUrl(img) {
   return img?.original || img?.large || img?.large_resize || img?.small || img?.small_resize || null;
 }
 
-function ymInRange(ym, fromYm, toYm) {
-  if (!ym) return false;
-  const okFmt = /^20\d{2}-\d{2}$/.test(ym);
-  if (!okFmt) return true; // don't block on weird input
-  if (fromYm && /^20\d{2}-\d{2}$/.test(fromYm) && ym < fromYm) return false;
-  if (toYm && /^20\d{2}-\d{2}$/.test(toYm) && ym > toYm) return false;
-  return true;
-}
-
-function buildPagedApiUrl(baseUrl, defaultQuery, opts) {
-  const url = new URL(baseUrl);
+function buildPagedApiUrl(mode, info, opts) {
+  const { childId, defaultQuery, enrollmentId } = info;
+  if (!/^[1-9]\d*$/.test(String(childId)) ||
+      (enrollmentId != null && !/^(?:-1|[1-9]\d*)$/.test(String(enrollmentId)))) {
+    throw new Error('INVALID_SELECTION');
+  }
+  const apiPath = mode === 'album'
+    ? '/api/v1_3/children/' + childId + '/albums/'
+    : '/api/v1_2/children/' + childId + '/reports/';
+  const url = new URL(apiPath, 'https://www.kidsnote.com');
   const defaults = defaultQuery && typeof defaultQuery === 'object' ? defaultQuery : {};
   for (const [k, v] of Object.entries(defaults)) {
-    if (v == null || v === '') continue;
+    if (v == null) continue;
     url.searchParams.set(k, String(v));
   }
   if (opts?.pageToken) url.searchParams.set('page', String(opts.pageToken));
   url.searchParams.set('page_size', String(opts.pageSize));
   url.searchParams.set('tz', String(opts.tz));
-  url.searchParams.set('child', String(opts.childId));
+  // Preserve the page's child filter, including an empty or absent filter.
+  // Fallback detection supplies its own explicit child filter.
   return url.toString();
-}
-
-async function downloadAlbumFromApi(root, album, index, total, filters, startTs, counters) {
-  if (stopRequested) return { ok: true, skipped: true, stopped: true };
-
-  const created = album.created || '';
-  const date = created.slice(0, 10) || 'unknown-date'; // YYYY-MM-DD
-  const ym = created.slice(0, 7) || '';
-  const fromYm = filters?.fromYm || '';
-  const toYm = filters?.toYm || '';
-  if ((fromYm || toYm) && !ymInRange(ym, fromYm, toYm)) {
-    return { ok: true, skipped: true };
-  }
-
-  const title = sanitizeSegment(album.title || 'album', 60);
-  const rootSeg = sanitizeSegment(root, 40);
-  // Base dir (human-friendly) + fallback dir (minimal) for Invalid filename errors.
-  // User preference: keep folder names clean (no trailing id) when possible.
-  const dirBase = `${rootSeg}/${date}-${title}`;
-  const dirFallback = `${rootSeg}/${date}-${album.id}`;
-
-  await setProgress(`Idx: ${index + 1} (다운로드: ${counters.albumsDownloaded}, 스킵: ${counters.albumsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} (text)`);
-  counters.albumsDownloaded++;
-
-  const label = `${date}-${title} (id=${album.id})`;
-
-  const textRes = await safeDownload(
-    'text 저장',
-    `앨범: ${label}\n파일: text.txt`,
-    () => downloadTextFile(`${dirBase}/text.txt`, album.content || ''),
-    () => downloadTextFile(`${dirFallback}/text.txt`, album.content || '')
-  );
-  if (!textRes.ok) { counters.errors++; return { ok: false, error: textRes.error }; }
-
-  const pad = (n) => String(n).padStart(3, '0');
-
-  const images = (album.attached_images || []).map(pickBestImageUrl).filter(Boolean);
-  for (const [i, url] of images.entries()) {
-    if (stopRequested) break;
-    const ext = (new URL(url)).pathname.split('.').pop() || 'jpg';
-    await setProgress(`Idx: ${index + 1} (다운로드: ${counters.albumsDownloaded}, 스킵: ${counters.albumsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} photo ${i + 1}/${images.length}`);
-    const filenameBase = `${dirBase}/photos/${pad(i + 1)}.${ext}`;
-    const filenameFallback = `${dirFallback}/photos/${pad(i + 1)}.${ext}`;
-    const r = await safeDownload(
-      'photo 다운로드',
-      `앨범: ${label}\n파일: photos/${pad(i + 1)}.${ext}`,
-      () => downloadUrl(filenameBase, url),
-      () => downloadUrl(filenameFallback, url)
-    );
-    if (!r.ok) { counters.errors++; return { ok: false, error: r.error }; }
-    counters.photosDownloaded++;
-    await sleep(80);
-  }
-
-  const videos = (album.attached_videos || []).map(pickBestVideoUrl).filter(Boolean);
-  for (const [i, url] of videos.entries()) {
-    if (stopRequested) break;
-    const ext = (new URL(url)).pathname.split('.').pop() || 'mp4';
-    await setProgress(`Idx: ${index + 1} (다운로드: ${counters.albumsDownloaded}, 스킵: ${counters.albumsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} video ${i + 1}/${videos.length}`);
-    const filenameBase = `${dirBase}/videos/${pad(i + 1)}.${ext}`;
-    const filenameFallback = `${dirFallback}/videos/${pad(i + 1)}.${ext}`;
-    const r = await safeDownload(
-      'video 다운로드',
-      `앨범: ${label}\n파일: videos/${pad(i + 1)}.${ext}`,
-      () => downloadUrl(filenameBase, url),
-      () => downloadUrl(filenameFallback, url)
-    );
-    if (!r.ok) { counters.errors++; return { ok: false, error: r.error }; }
-    counters.videosDownloaded++;
-    await sleep(120);
-  }
-
-  await setStored('lastProgress', { index: index + 1, total, albumId: album.id });
-  return { ok: true, dir: dirBase, counts: { images: images.length, videos: videos.length } };
-}
-
-async function startDownloadAlbums(tabId, root, filters) {
-  stopRequested = false;
-  await setStored('stopRequested', false);
-  await setFinalReport('');
-
-  const startTs = Date.now();
-  const rangeText = (filters?.fromYm || filters?.toYm)
-    ? `${filters?.fromYm || '...'} ~ ${filters?.toYm || '...'}`
-    : '전체';
-  await setProgress(`시작: root=${sanitizeSegment(root)} / 기간=${rangeText}`);
-
-  const counters = { albumsDownloaded: 0, albumsSkipped: 0, photosDownloaded: 0, videosDownloaded: 0, errors: 0, lastError: '' };
-
-  // Stream scan pages and download without storing the full album list (avoids chrome.storage quota).
-  const { childId, baseUrl, defaultQuery } = await getAlbumApiInfo(tabId);
-
-  // Kidsnote API supports larger page_size (tested: 100).
-  const pageSize = 100;
-  const tz = 'Asia/Seoul';
-
-  let pageToken = null;
-  let seenTokens = new Set();
-
-  // first page (total count is unreliable on some accounts)
-  const firstUrl = buildPagedApiUrl(baseUrl, defaultQuery, { childId, pageSize, tz });
-  const first = await fetchAlbumsJsonViaTab(tabId, firstUrl);
-
-  // Only trust count if it looks plausible (> page size). Otherwise show "?".
-  const total = (typeof first.count === 'number' && first.count > (first.results?.length || 0)) ? first.count : null;
-
-  await setStored('lastProgress', { index: 0, total: total ?? '?', albumId: null });
-
-  let processed = 0;
-  let doneRange = false;
-
-  const fromYm = filters?.fromYm || '';
-  const toYm = filters?.toYm || '';
-
-  function inRange(ym) {
-    return !(fromYm || toYm) || ymInRange(ym, fromYm, toYm);
-  }
-
-  async function handleResults(results) {
-    for (const album of results || []) {
-      if (stopRequested) { doneRange = true; break; }
-      const created = album.created || '';
-      const ym = created.slice(0, 7) || '';
-
-      // Optimization for old ranges: data is newest->oldest.
-      if (toYm && ym && ym > toYm) {
-        counters.albumsSkipped++; processed++;
-        continue;
-      }
-      if (fromYm && ym && ym < fromYm) {
-        doneRange = true;
-        break;
-      }
-
-      if (!inRange(ym)) {
-        counters.albumsSkipped++; processed++;
-        continue;
-      }
-
-      const res = await downloadAlbumFromApi(root, album, processed, total ?? '?', filters, startTs, counters);
-      if (!res?.ok) {
-        counters.lastError = res.error || 'unknown';
-        // Persist last error details for the popup
-        await setStored('lastErrorDetail', counters.lastError);
-        doneRange = true; // stop on fatal error to avoid silent partial runs
-        break;
-      }
-      processed++;
-      await setStored('lastProgress', { index: processed, total: total ?? '?', albumId: album.id });
-      await sleep(80);
-    }
-
-    // Light progress update during scanning/skipping so it doesn't look stuck.
-    if (fromYm || toYm) {
-      const sampleYm = (results?.[0]?.created || '').slice(0, 7);
-      await setProgress(`탐색/다운로드 중… 경과 ${fmtElapsed(Date.now()-startTs)}\nIdx:${processed} (다운로드:${counters.albumsDownloaded}, 스킵:${counters.albumsSkipped}) 현재:${sampleYm || '?'} 목표:${rangeText}`);
-    }
-  }
-
-  await handleResults(first.results);
-  pageToken = first.next;
-
-  for (let i = 0; i < 5000; i++) {
-    if (!pageToken) break;
-    if (seenTokens.has(pageToken)) break;
-    seenTokens.add(pageToken);
-
-    if (doneRange) break;
-
-    const url = buildPagedApiUrl(baseUrl, defaultQuery, { childId, pageSize, tz, pageToken });
-    const j = await fetchAlbumsJsonViaTab(tabId, url);
-    await handleResults(j.results);
-    pageToken = j.next;
-  }
-
-  const elapsed = fmtElapsed(Date.now()-startTs);
-  const errPart = counters.errors ? `\n에러: ${counters.errors}건\n마지막: ${counters.lastError}` : '';
-  const report = `결과:\n- 앨범: ${counters.albumsDownloaded}개\n- 사진: ${counters.photosDownloaded}개\n- 동영상: ${counters.videosDownloaded}개${errPart}\n- 총 소요: ${elapsed}`;
-  await setFinalReport(report);
-
-  await setStored('lastProgress', { index: processed, total: total ?? '?', albumId: null, done: true, downloadedAlbums: counters.albumsDownloaded });
-  await setProgress(stopRequested ? `중단됨 (${elapsed})` : `완료 (${elapsed})`);
-}
-
-
-function pickBestReportImageUrl(img) {
-  // same shape as album images
-  return img?.original || img?.large || img?.large_resize || img?.small || img?.small_resize || null;
-}
-
-function flattenVideoUrl(v) {
-  if (!v) return [];
-  if (typeof v === 'string') return [v];
-  if (typeof v === 'object') return [v.high, v.low, v.url].filter(Boolean);
-  return [];
-}
-
-function getReportVideoUrls(report) {
-  const urls = [];
-  urls.push(...flattenVideoUrl(report.attached_video));
-  urls.push(...flattenVideoUrl(report.material_video));
-  // Some responses may include arrays
-  if (Array.isArray(report.attached_videos)) {
-    for (const v of report.attached_videos) urls.push(...flattenVideoUrl(v));
-  }
-  return [...new Set(urls)].filter(Boolean);
-}
-
-function getReportFiles(report) {
-  const files = [];
-  const arr = report.attached_files;
-  if (Array.isArray(arr)) {
-    for (const f of arr) {
-      if (!f) continue;
-      if (typeof f === 'string') files.push({ url: f, name: null });
-      else files.push({ url: f.url || f.file || f.download_url || f.downloadUrl || null, name: f.name || f.filename || f.original_name || null });
-    }
-  }
-  return files.filter((x) => x.url);
 }
 
 function extractUrlExtension(url) {
@@ -416,309 +134,402 @@ function hasFileLikeExtension(name) {
   return /\.[A-Za-z0-9]{1,10}$/.test(name || '');
 }
 
-async function downloadReportFromApi(root, report, index, total, filters, startTs, counters) {
-  if (stopRequested) return { ok: true, skipped: true, stopped: true };
+function videoSources(post, mode) {
+  const videos = [...(post.attached_videos || [])];
+  if (mode === 'report') videos.unshift(post.attached_video, post.material_video);
+  const selected = [];
+  for (const video of videos) {
+    if (!video) continue;
+    const variants = typeof video === 'string' ? [video] : [video.high, video.low, video.url].filter(Boolean);
+    const existing = selected.find(entry => variants.some(url => entry.variants.has(url)));
+    if (existing) {
+      for (const url of variants) existing.variants.add(url);
+      if (video.high) existing.url = video.high;
+      continue;
+    }
+    selected.push({ id: video.id, url: variants[0], variants: new Set(variants) });
+  }
+  return selected.map(({ id, url }) => ({ id, url }));
+}
 
-  const created = report.created || report.date_written || '';
-  const date = String(created).slice(0, 10) || 'unknown-date';
-  const ym = String(created).slice(0, 7) || '';
+function* postFiles(post, mode) {
+  yield { kind: 'text', name: 'text.txt', text: post.content || '' };
+  const number = index => String(index + 1).padStart(3, '0');
+  for (const [index, image] of (post.attached_images || []).entries()) {
+    const url = typeof image === 'string' ? image : pickBestImageUrl(image);
+    const ext = extractUrlExtension(url) || 'jpg';
+    yield { kind: 'photos', id: image?.id, url, name: `photos/${number(index)}.${ext}` };
+  }
+  for (const [index, video] of videoSources(post, mode).entries()) {
+    const ext = extractUrlExtension(video.url) || 'mp4';
+    yield { kind: 'videos', ...video, name: `videos/${number(index)}.${ext}` };
+  }
+  if (mode !== 'report') return;
+  for (const [index, file] of (post.attached_files || []).entries()) {
+    const url = typeof file === 'string' ? file : file?.url || file?.file || file?.download_url || file?.downloadUrl;
+    const fallback = 'file_' + number(index);
+    const name = sanitizeSegment(file?.name || file?.filename || file?.original_name || fallback, 60);
+    const ext = extractUrlExtension(url);
+    const suffix = ext && !hasFileLikeExtension(name) ? '.' + ext : '';
+    yield { kind: 'files', id: file?.id, url, name: 'files/' + name + suffix };
+  }
+}
 
-  const fromYm = filters?.fromYm || '';
-  const toYm = filters?.toYm || '';
-  if ((fromYm || toYm) && !ymInRange(ym, fromYm, toYm)) {
-    return { ok: true, skipped: true };
+// Match a refreshed signed URL by the attachment ID or its path, without the query.
+async function fileKey(postKey, file, position) {
+  if (file.kind === 'text') return fingerprint([postKey, 'text', file.text]);
+  let identity = file.id;
+  if (identity == null) {
+    try { identity = new URL(file.url).pathname; }
+    catch { identity = null; }
+    identity = [position, identity];
+  }
+  return fingerprint([postKey, file.kind, identity]);
+}
+
+async function folderFor(job, post, postKey, date) {
+  const title = job.mode === 'album' ? post.title || 'album' : post.class_name || post.author_name || 'report';
+  const id = sanitizeSegment(String(post.id ?? postKey.slice(0, 12)), 30);
+  const base = date + '-' + sanitizeSegment(title, 60);
+  const first = job.mode === 'album' ? base : base + '-' + id;
+  // Claim each directory once. A later page or another run can contain the same title.
+  for (const candidate of [first, base + '-' + id, base + '-' + postKey.slice(0, 16)]) {
+    const path = job.root + '/' + candidate;
+    const key = ['folder', await fingerprint(path.normalize('NFC').toLowerCase())];
+    const owner = await read(key);
+    if (owner === postKey) return path;
+    if (!owner) {
+      await write(key, postKey);
+      return path;
+    }
+  }
+  throw new Error('저장 폴더 충돌을 해결할 수 없습니다.');
+}
+
+async function waitForDownload(id) {
+  while (true) {
+    const [item] = await chrome.downloads.search({ id });
+    if (!item) throw new Error('DOWNLOAD_NOT_FOUND');
+    if (item.state === 'complete') return;
+    if (item.state === 'interrupted') {
+      const error = new Error('DOWNLOAD_INTERRUPTED:' + (item.error || 'UNKNOWN'));
+      error.requestServer = serverOf(item.url);
+      error.finalServer = serverOf(item.finalUrl);
+      throw error;
+    }
+    await sleep(250);
+  }
+}
+
+async function startFile(file, directory, postKey) {
+  const url = file.kind === 'text' ? makeDataUrl('text/plain', file.text) : checkedAttachmentUrl(file.url);
+  const save = filename => chrome.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
+  try {
+    return await save(directory + '/' + file.name);
+  } catch (error) {
+    if (!/Invalid filename/i.test(error.message)) throw error;
+    const ext = extractUrlExtension(file.url) || (file.kind === 'text' ? 'txt' : 'bin');
+    return save(`backup/${postKey.slice(0, 16)}/${file.kind}/${file.index}.${ext}`);
+  }
+}
+
+// A recorded download can still be running after worker suspension. Rejoin it first.
+async function saveFile(run, file, key, directory, postKey) {
+  const receiptKey = ['download', key];
+  const failureKey = ['failed', run.job.id, key];
+  const previous = await read(receiptKey);
+  const [item] = previous == null ? [] : await chrome.downloads.search({ id: previous });
+  let id;
+  if (item?.state === 'complete' && item.exists !== false) {
+    run.skipped++;
+  } else {
+    try {
+      id = item?.state === 'in_progress' ? previous : await startFile(file, directory, postKey);
+    } catch (error) {
+      const stage = /ATTACHMENT_URL/.test(codeOf(error)) ? 'address' : 'start';
+      await recordFailure(run, failureKey, key, file, error, stage);
+      return;
+    }
+    await write(receiptKey, id);
+    try {
+      await waitForDownload(id);
+    } catch (error) {
+      const stage = error.message?.startsWith('DOWNLOAD_INTERRUPTED:') ? 'transfer' : 'check';
+      await recordFailure(run, failureKey, key, file, error, stage);
+      return;
+    }
+    run.saved[file.kind]++;
+    await sleep(file.kind === 'videos' ? 120 : 80);
+  }
+  run.lastId = id ?? previous;
+  if (run.failures.has(key)) {
+    await remove(failureKey);
+    run.failures.delete(key);
+  }
+}
+
+async function recordFailure(run, failureKey, key, file, error, stage) {
+  const failure = {
+    key, kind: file.kind, reason: codeOf(error), stage,
+    attempts: (run.failures.get(key)?.attempts ?? 0) + 1,
+    savedBefore: savedCount(run),
+    server: file.kind === 'text' ? '해당 없음' : error.requestServer ?? serverOf(file.url),
+    finalServer: file.kind === 'text' ? null : error.finalServer ?? null
+  };
+  await write(failureKey, failure);
+  run.failures.set(key, failure);
+}
+
+const taskKey = id => ['job', id];
+
+async function pendingJobs() {
+  const jobs = await list(['job']);
+  return Promise.all(jobs.sort((a, b) => b.updated - a.updated).map(async job => {
+    const failures = await list(['failed', job.id]);
+    return { ...job, count: failures.length, groups: groupFailures(failures) };
+  }));
+}
+
+async function processPost(run, post, postKey, date) {
+  const positions = { text: 0, photos: 0, videos: 0, files: 0 };
+  let directory;
+  for (const file of postFiles(post, run.job.mode)) {
+    if (stopRequested) return;
+    file.index = ++positions[file.kind];
+    const key = await fileKey(postKey, file, file.index);
+    if (run.retry && !run.remaining.has(key)) continue;
+    if (run.resume && run.failures.has(key)) continue;
+    directory ??= await folderFor(run.job, post, postKey, date);
+    const month = date === 'unknown-date' ? '' : date.slice(0, 4) + '년 ' + Number(date.slice(5,7)) + '월 ';
+    await reportProgress(run, month + kindName(file.kind) + ' 저장 중');
+    await saveFile(run, file, key, directory, postKey);
+    if (run.retry) run.remaining.delete(key);
+  }
+}
+
+async function scan(run, info, scope) {
+  const { mode, filters } = run.job;
+  const tokens = new Set();
+  const posts = new Set();
+  let pageToken;
+  for (let page = 1; page <= 5000; page++) {
+    if (stopRequested) return;
+    run.stage = 'list';
+    await reportProgress(run, '게시물 목록을 확인하고 있어요.');
+    const url = buildPagedApiUrl(mode, info, { pageToken, pageSize: 100, tz: 'Asia/Seoul' });
+    const data = await fetchListPage(url, info.enrollmentId);
+    // Pages can overlap when new posts arrive during a download.
+    const identityOf = post => post.id ?? [String(post.created || post.date_written || ''), post.title, post.content];
+    const keys = await Promise.all(data.results.map(post => fingerprint([scope, identityOf(post)])));
+    if (!data.next && !run.retry && !filters.fromYm && !filters.toYm) {
+      run.total = posts.size + new Set(keys.filter(key => !posts.has(key))).size;
+    }
+    const previousSize = posts.size;
+    for (const [index, post] of data.results.entries()) {
+      if (stopRequested) return;
+      const created = String(post.created || post.date_written || '');
+      const month = created.slice(0, 7);
+      if ((filters.fromYm || filters.toYm) && !/^20\d{2}-(0[1-9]|1[0-2])$/.test(month)) {
+        throw new Error('게시물 날짜를 확인하지 못했습니다.');
+      }
+      // The API lists posts newest first.
+      if (filters.fromYm && month < filters.fromYm) return;
+      const postKey = keys[index];
+      if (posts.has(postKey)) continue;
+      posts.add(postKey);
+      if (filters.toYm && month > filters.toYm) continue;
+      const date = /^\d{4}-\d{2}-\d{2}/.test(created) ? created.slice(0, 10) : 'unknown-date';
+      run.stage = 'process';
+      await processPost(run, post, postKey, date);
+      run.stage = 'list';
+      if (!stopRequested) run.processed++;
+      if (run.retry && !run.remaining.size) return;
+    }
+    if (page > 1 && data.results.length && previousSize === posts.size) {
+      throw new Error('같은 게시물 목록이 반복되었습니다.');
+    }
+    if (!data.next) return;
+    const next = String(data.next);
+    if (!data.results.length || tokens.has(next)) {
+      throw new Error('다음 페이지가 반복되거나 비어 있습니다.');
+    }
+    tokens.add(next);
+    pageToken = next;
+  }
+  throw new Error('페이지 조회 한도에 도달했습니다.');
+}
+
+const savedCount = run => Object.values(run.saved).reduce((total, n) => total + n, 0);
+
+function metrics(run, detail, phase) {
+  const done = run.retry ? run.initialFailures - run.remaining.size : run.processed;
+  return {
+    id: run.job.id, mode: run.job.mode, lastId: run.lastId ?? null,
+    operation: run.job.operation, savedCount: savedCount(run),
+    missing: run.retry && phase === 'partial' ? run.remaining.size : 0,
+    phase, detail, stage: run.stage, saved: run.saved, skipped: run.skipped, failures: run.failures.size,
+    unit: run.retry ? '파일' : '게시물', done, total: run.total
+  };
+}
+
+function reportProgress(run, detail) {
+  return chrome.storage.session.set({
+    progress: metrics(run, detail, 'running')
+  });
+}
+
+async function runJob(message, context) {
+  const retry = message.kind === 'RETRY_FAILED';
+  const resume = message.kind === 'RESUME_DOWNLOAD';
+  const savedJob = retry || resume ? await read(taskKey(message.jobId)) : null;
+  if ((retry || resume) && !savedJob) throw new Error('저장된 작업을 찾을 수 없습니다.');
+  const mode = savedJob?.mode || (message.kind === 'START_DOWNLOAD_ALBUM' ? 'album' : 'report');
+  const root = savedJob?.root || sanitizeSegment(message.root || 'Kidsnote', 40);
+  const filters = savedJob?.filters || { fromYm: message.filters?.fromYm ?? '', toYm: message.filters?.toYm ?? '' };
+  validatePeriod(filters);
+  await chrome.storage.session.set({ taskMode: mode });
+  const tab = await chrome.tabs.get(message.tabId);
+  if (new URL(tab.url || 'about:blank').origin !== 'https://www.kidsnote.com') {
+    throw new Error('OPEN_KIDSNOTE');
+  }
+  await ensurePageReady(message.tabId, mode, mode === 'album' ? 'PING_KN_DL' : 'PING_KN_DL_REPORT');
+  if (stopRequested) return { phase: 'stopped', mode };
+  context.stage = 'selection';
+  const info = await selectionInfo(message.tabId, mode);
+  if (message.selection && message.selection !== await selectionKey(info)) {
+    throw new Error('CHILD_SELECTION_CHANGED');
+  }
+  await chrome.storage.session.set({ activeSelection: info.label || '키즈노트에서 선택한 자녀' });
+  const query = info.defaultQuery || {};
+  if (query.child && String(query.child) !== String(info.childId)) throw new Error('선택한 자녀를 다시 확인하세요.');
+  const scope = await fingerprint([info.account, info.childId, info.enrollmentId, mode, root]);
+  const id = await fingerprint([scope, query.child || info.childId, query.class, query.center, filters.fromYm, filters.toYm]);
+  if (savedJob && savedJob.id !== id) {
+    throw new Error('이전 작업의 계정·자녀·기관과 같은 대상을 선택하고 다시 연결하세요.');
+  }
+  context.stage = 'storage';
+  const failures = await list(['failed', id]);
+  if (retry && !failures.length) throw new Error('재시도할 파일이 없습니다.');
+  const job = { id, mode, root, filters, operation: context.operation, updated: Date.now(), scanned: retry && savedJob.scanned };
+  const run = {
+    job, retry, resume, processed: 0, initialFailures: failures.length,
+    total: retry ? failures.length : null,
+    failures: new Map(failures.map(f => [f.key, f])),
+    remaining: new Set(failures.map(f => f.key)),
+    skipped: 0, saved: { text: 0, photos: 0, videos: 0, files: 0 }
+  };
+  await write(taskKey(id), job);
+  let problem;
+  try {
+    await scan(run, info, scope);
+    if (!stopRequested && !retry) job.scanned = true;
+  } catch (error) {
+    problem = codeOf(error);
+    if (!retry) job.scanned = false;
   }
 
-  const title = sanitizeSegment(report.class_name || report.author_name || 'report', 60);
-  const reportId = sanitizeSegment(String(report.id || `item-${index + 1}`), 40);
-  const rootSeg = sanitizeSegment(root, 40);
-  // Keep per-item folder unique to avoid mixing files when title/date repeats.
-  const dirBase = `${rootSeg}/${date}-${title}-${reportId}`;
-  const dirFallback = `${rootSeg}/${date}-${reportId}`;
-
-  await setProgress(`Idx: ${index + 1} (다운로드: ${counters.itemsDownloaded}, 스킵: ${counters.itemsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} (text)`);
-  counters.itemsDownloaded++;
-
-  const label = `${date}-${title} (id=${report.id})`;
-
-  const textRes = await safeDownload(
-    'text 저장',
-    `알림장: ${label}\n파일: text.txt`,
-    () => downloadTextFile(`${dirBase}/text.txt`, report.content || ''),
-    () => downloadTextFile(`${dirFallback}/text.txt`, report.content || '')
-  );
-  if (!textRes.ok) { counters.errors++; return { ok: false, error: textRes.error }; }
-
-  const pad = (n) => String(n).padStart(3, '0');
-
-  const images = (report.attached_images || []).map(pickBestReportImageUrl).filter(Boolean);
-  for (const [i, url] of images.entries()) {
-    if (stopRequested) break;
-    const ext = (new URL(url)).pathname.split('.').pop() || 'jpg';
-    await setProgress(`Idx: ${index + 1} (다운로드: ${counters.itemsDownloaded}, 스킵: ${counters.itemsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} photo ${i + 1}/${images.length}`);
-    const filenameBase = `${dirBase}/photos/${pad(i + 1)}.${ext}`;
-    const filenameFallback = `${dirFallback}/photos/${pad(i + 1)}.${ext}`;
-    const r = await safeDownload(
-      'photo 다운로드',
-      `알림장: ${label}\n파일: photos/${pad(i + 1)}.${ext}`,
-      () => downloadUrl(filenameBase, url),
-      () => downloadUrl(filenameFallback, url)
-    );
-    if (!r.ok) { counters.errors++; return { ok: false, error: r.error }; }
-    counters.photosDownloaded++;
-    await sleep(80);
+  const missing = run.failures.size;
+  const phase = problem ? 'error' : stopRequested ? 'stopped' : missing ? 'partial' : job.scanned ? 'done' : 'pending';
+  const result = metrics(run, problem || '', phase);
+  if (job.scanned && !missing) await remove(taskKey(id));
+  else {
+    job.diagnostic = {
+      operation: job.operation, savedCount: result.savedCount, skipped: result.skipped,
+      missing: result.missing, problem: problem ?? null, stage: result.stage
+    };
+    await write(taskKey(id), job);
   }
+  return result;
+}
 
-  const videos = getReportVideoUrls(report);
-  for (const [i, url] of videos.entries()) {
-    if (stopRequested) break;
-    const ext = (new URL(url)).pathname.split('.').pop() || 'mp4';
-    await setProgress(`Idx: ${index + 1} (다운로드: ${counters.itemsDownloaded}, 스킵: ${counters.itemsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} video ${i + 1}/${videos.length}`);
-    const filenameBase = `${dirBase}/videos/${pad(i + 1)}.${ext}`;
-    const filenameFallback = `${dirFallback}/videos/${pad(i + 1)}.${ext}`;
-    const r = await safeDownload(
-      'video 다운로드',
-      `알림장: ${label}\n파일: videos/${pad(i + 1)}.${ext}`,
-      () => downloadUrl(filenameBase, url),
-      () => downloadUrl(filenameFallback, url)
-    );
-    if (!r.ok) { counters.errors++; return { ok: false, error: r.error }; }
-    counters.videosDownloaded++;
-    await sleep(120);
+async function ensurePageReady(tabId, mode, pingKind) {
+  const tab = await chrome.tabs.get(tabId);
+  const url = new URL(tab.url || 'about:blank');
+  const inMode = url.origin === 'https://www.kidsnote.com' && url.pathname.startsWith(`/service/${mode}`);
+  const ping = async () => {
+    try { return !!(await chrome.tabs.sendMessage(tabId, { kind: pingKind }))?.ok; }
+    catch { return false; }
+  };
+  // A forced reload can reset the selected child in the site's client-side state.
+  if (inMode && await ping()) return false;
+
+  if (!inMode) {
+    await chrome.tabs.update(tabId, { url: `https://www.kidsnote.com/service/${mode}` });
+  } else {
+    // Needed after installing/reloading the extension on an already-open tab.
+    await chrome.tabs.reload(tabId);
   }
-
-  const files = getReportFiles(report);
-  for (const [i, f] of files.entries()) {
-    if (stopRequested) break;
-    const url = f.url;
-    const baseName = sanitizeSegment(f.name || `file_${pad(i + 1)}`, 60);
-    const urlExt = extractUrlExtension(url);
-    const fname = (urlExt && !hasFileLikeExtension(baseName)) ? `${baseName}.${urlExt}` : baseName;
-    await setProgress(`Idx: ${index + 1} (다운로드: ${counters.itemsDownloaded}, 스킵: ${counters.itemsSkipped || 0})\n경과: ${fmtElapsed(Date.now()-startTs)}\n현재: ${date}-${title} file ${i + 1}/${files.length}`);
-    const filenameBase = `${dirBase}/files/${fname}`;
-    const filenameFallback = `${dirFallback}/files/${fname}`;
-    const r = await safeDownload(
-      'file 다운로드',
-      `알림장: ${label}\n파일: files/${fname}`,
-      () => downloadUrl(filenameBase, url),
-      () => downloadUrl(filenameFallback, url)
-    );
-    if (!r.ok) { counters.errors++; return { ok: false, error: r.error }; }
-    counters.filesDownloaded++;
-    await sleep(80);
+  for (let attempt = 0; attempt < 15; attempt++) {
+    await sleep(400);
+    if (await ping()) return true;
   }
+  throw new Error('CONTENT_SCRIPT_NOT_READY');
+}
 
+const commands = new Set(['START_DOWNLOAD_ALBUM', 'START_DOWNLOAD_REPORT', 'RESUME_DOWNLOAD', 'RETRY_FAILED']);
+
+
+async function handleMessage(message) {
+  const kind = message.kind;
+  if (kind === 'GET_JOBS') {
+    const jobs = await pendingJobs();
+    if (!downloadRunning) {
+      const state = await chrome.storage.session.get(['downloadRunning', 'taskMode', 'progress']);
+      if (state.downloadRunning && !downloadRunning) {
+        const progress = {mode: state.taskMode, ...state.progress, phase: 'error', stage: 'session', detail: 'SESSION_ENDED'};
+        await chrome.storage.session.set({downloadRunning: false, stopPending: false, progress, activeSelection: ''});
+        await badge('error');
+      }
+    }
+    return { ok: true, jobs, running: downloadRunning };
+  }
+  if (kind === 'STOP_DOWNLOAD') {
+    if (downloadRunning) {
+      stopRequested = true;
+      await chrome.storage.session.set({ stopPending: true });
+    }
+    return { ok: true };
+  }
+  if (downloadRunning) throw new Error('이미 진행 중인 작업이 있습니다.');
+  if (!message.tabId) throw new Error('키즈노트 탭을 확인하세요.');
+  if (kind === 'PREVIEW_SELECTION') {
+    const info = await selectionInfo(message.tabId, message.mode);
+    return { ok: true, label: info.label, selection: await selectionKey(info) };
+  }
+  if (!commands.has(kind)) throw new Error('알 수 없는 요청입니다.');
+  if (kind.startsWith('START_')) validatePeriod(message.filters || {});
+  downloadRunning = true;
+  stopRequested = false;
+  try {
+    await chrome.storage.session.set({
+      downloadRunning: true, taskMode: kind === 'START_DOWNLOAD_REPORT' ? 'report' : 'album',
+      progress: null, activeSelection: '', stopPending: false
+    });
+  } catch (error) {
+    downloadRunning = false;
+    throw error;
+  }
+  await badge('running');
+  const context = {
+    stage: 'setup',
+    operation: kind === 'RETRY_FAILED' ? 'retry' : kind === 'RESUME_DOWNLOAD' ? 'resume' : 'start'
+  };
+  runJob(message, context)
+    .catch(async error => {
+      const {taskMode} = await chrome.storage.session.get('taskMode');
+      return {mode: taskMode, phase: 'error', operation: context.operation, stage: context.stage, detail: codeOf(error)};
+    })
+    .then(async progress => {
+      if (progress.phase === 'done') progress.completedAt = Date.now();
+      await badge(progress.phase);
+      downloadRunning = false;
+      await chrome.storage.session.set({progress, downloadRunning: false, activeSelection: '', stopPending: false});
+    });
   return { ok: true };
 }
 
-async function startDownloadReports(tabId, root, filters) {
-  stopRequested = false;
-  await setStored('stopRequested', false);
-  await setFinalReport('');
-
-  const startTs = Date.now();
-  const rangeText = (filters?.fromYm || filters?.toYm)
-    ? `${filters?.fromYm || '...'} ~ ${filters?.toYm || '...'}`
-    : '전체';
-  await setProgress(`시작(알림장): root=${sanitizeSegment(root)} / 기간=${rangeText}`);
-
-  const counters = { itemsDownloaded: 0, itemsSkipped: 0, photosDownloaded: 0, videosDownloaded: 0, filesDownloaded: 0, errors: 0, lastError: '' };
-
-  const { childId, baseUrl, defaultQuery } = await getReportApiInfo(tabId);
-  const pageSize = 100;
-  const tz = 'Asia/Seoul';
-
-  let pageToken = null;
-  let seenTokens = new Set();
-
-  const firstUrl = buildPagedApiUrl(baseUrl, defaultQuery, { childId, pageSize, tz });
-  const first = await fetchReportsJsonViaTab(tabId, firstUrl);
-  const total = (typeof first.count === 'number' && first.count > (first.results?.length || 0)) ? first.count : null;
-
-  let processed = 0;
-  let doneRange = false;
-
-  const fromYm = filters?.fromYm || '';
-  const toYm = filters?.toYm || '';
-
-  function inRange(ym) {
-    return !(fromYm || toYm) || ymInRange(ym, fromYm, toYm);
-  }
-
-  async function handleResults(results) {
-    for (const r of results || []) {
-      if (stopRequested) { doneRange = true; break; }
-      const created = r.created || r.date_written || '';
-      const ym = String(created).slice(0, 7) || '';
-
-      if (toYm && ym && ym > toYm) { counters.itemsSkipped++; processed++; continue; }
-      if (fromYm && ym && ym < fromYm) { doneRange = true; break; }
-      if (!inRange(ym)) { counters.itemsSkipped++; processed++; continue; }
-
-      const res = await downloadReportFromApi(root, r, processed, total ?? '?', filters, startTs, counters);
-      if (!res?.ok) {
-        counters.lastError = res.error || 'unknown';
-        doneRange = true;
-        break;
-      }
-      processed++;
-      await sleep(80);
-    }
-
-    if (fromYm || toYm) {
-      const sampleYm = String(results?.[0]?.created || results?.[0]?.date_written || '').slice(0, 7);
-      await setProgress(`탐색/다운로드(알림장) 중… 경과 ${fmtElapsed(Date.now()-startTs)}\nIdx:${processed} (다운로드:${counters.itemsDownloaded}, 스킵:${counters.itemsSkipped}) 현재:${sampleYm || '?'} 목표:${rangeText}`);
-    }
-  }
-
-  await handleResults(first.results);
-  pageToken = first.next;
-
-  for (let i = 0; i < 5000; i++) {
-    if (!pageToken) break;
-    if (seenTokens.has(pageToken)) break;
-    seenTokens.add(pageToken);
-    if (doneRange) break;
-
-    const url = buildPagedApiUrl(baseUrl, defaultQuery, { childId, pageSize, tz, pageToken });
-    const j = await fetchReportsJsonViaTab(tabId, url);
-    await handleResults(j.results);
-    pageToken = j.next;
-  }
-
-  const elapsed = fmtElapsed(Date.now()-startTs);
-  const errPart = counters.errors ? `\n에러: ${counters.errors}건\n마지막: ${counters.lastError}` : '';
-  const report = `결과(알림장):\n- 글: ${counters.itemsDownloaded}개\n- 사진: ${counters.photosDownloaded}개\n- 동영상: ${counters.videosDownloaded}개\n- 파일: ${counters.filesDownloaded}개${errPart}\n- 총 소요: ${elapsed}`;
-  await setFinalReport(report);
-  await setProgress(stopRequested ? `중단됨 (${elapsed})` : `완료 (${elapsed})`);
-}
-
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
-    try {
-      if (msg?.kind === 'ENSURE_ALBUM_PAGE') {
-        // 1) Ensure we're on the album list page.
-        const tab = await chrome.tabs.get(msg.tabId);
-        const isAlbum = tab.url?.startsWith('https://www.kidsnote.com/service/album');
-        if (!isAlbum) {
-          await chrome.tabs.update(msg.tabId, { url: 'https://www.kidsnote.com/service/album' });
-          await sleep(1200);
-        }
-
-        // 2) Force reload so content scripts attach after extension reloads.
-        await chrome.tabs.reload(msg.tabId);
-        await sleep(1500);
-
-        // 3) Verify content script is reachable.
-        let pingOk = false;
-        for (let i = 0; i < 10; i++) {
-          try {
-            const res = await chrome.tabs.sendMessage(msg.tabId, { kind: 'PING_KN_DL' });
-            if (res?.ok) { pingOk = true; break; }
-          } catch {}
-          await sleep(400);
-        }
-        if (!pingOk) throw new Error('CONTENT_SCRIPT_NOT_READY');
-
-        // 4) Verify we can detect the album API.
-        const api = await getAlbumApiInfo(msg.tabId);
-        await setStored('scanInfo', { childId: api.childId, baseUrl: api.baseUrl, ts: Date.now() });
-        await setStored('filters', msg.filters || {});
-        await setProgress('준비 완료: 앨범 페이지/세션 OK');
-        sendResponse({ ok: true, message: '준비 완료: 앨범 페이지/세션 OK' });
-        return;
-      }
-
-      if (msg?.kind === 'STOP_DOWNLOAD') {
-        stopRequested = true;
-        await setStored('stopRequested', true);
-        await setProgress('정지 요청됨… 현재 파일 처리 후 중단합니다.');
-        sendResponse({ ok: true });
-        return;
-      }
-
-      
-      if (msg?.kind === 'ENSURE_REPORT_PAGE') {
-        const tab = await chrome.tabs.get(msg.tabId);
-        const isReport = tab.url?.startsWith('https://www.kidsnote.com/service/report');
-        if (!isReport) {
-          await chrome.tabs.update(msg.tabId, { url: 'https://www.kidsnote.com/service/report' });
-          await sleep(1200);
-        }
-        await chrome.tabs.reload(msg.tabId);
-        await sleep(1500);
-
-        let pingOk = false;
-        for (let i = 0; i < 10; i++) {
-          try {
-            const res = await chrome.tabs.sendMessage(msg.tabId, { kind: 'PING_KN_DL_REPORT' });
-            if (res?.ok) { pingOk = true; break; }
-          } catch {}
-          await sleep(400);
-        }
-        if (!pingOk) throw new Error('CONTENT_SCRIPT_NOT_READY');
-
-        const api = await getReportApiInfo(msg.tabId);
-        await setStored('scanInfoReport', { childId: api.childId, baseUrl: api.baseUrl, ts: Date.now() });
-        await setStored('filters', msg.filters || {});
-        await setProgress('준비 완료: 알림장 페이지/세션 OK');
-        sendResponse({ ok: true, message: '준비 완료: 알림장 페이지/세션 OK' });
-        return;
-      }
-
-      if (msg?.kind === 'START_DOWNLOAD_ALBUM') {
-        if (downloadRunning) {
-          sendResponse({ ok: false, error: 'ALREADY_RUNNING' });
-          return;
-        }
-        const filters = msg.filters || (await getStored('filters', {}));
-        if (!msg.tabId) throw new Error('MISSING_TAB_ID');
-        await setDownloadRunning(true);
-        startDownloadAlbums(msg.tabId, msg.root || 'Kidsnote', filters)
-          .then(() => console.log('done'))
-          .catch(async (e) => {
-            const err = String(e?.message || e);
-            console.error(e);
-            await setProgress(`❌ 실행 실패: ${err}`);
-            await setFinalReport(`결과:
-- 에러: ${err}`);
-          })
-          .finally(async () => {
-            await setDownloadRunning(false);
-          });
-        sendResponse({ ok: true });
-        return;
-      }
-
-      if (msg?.kind === 'START_DOWNLOAD_REPORT') {
-        if (downloadRunning) {
-          sendResponse({ ok: false, error: 'ALREADY_RUNNING' });
-          return;
-        }
-        const filters = msg.filters || (await getStored('filters', {}));
-        if (!msg.tabId) throw new Error('MISSING_TAB_ID');
-        await setDownloadRunning(true);
-        startDownloadReports(msg.tabId, msg.root || 'Kidsnote', filters)
-          .then(() => console.log('done'))
-          .catch(async (e) => {
-            const err = String(e?.message || e);
-            console.error(e);
-            await setProgress(`❌ 실행 실패: ${err}`);
-            await setFinalReport(`결과:
-- 에러: ${err}`);
-          })
-          .finally(async () => {
-            await setDownloadRunning(false);
-          });
-        sendResponse({ ok: true });
-        return;
-      }
-
-sendResponse({ ok: false, error: 'unknown message' });
-    } catch (e) {
-      console.error(e);
-      sendResponse({ ok: false, error: String(e) });
-    }
-  })();
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
+  handleMessage(message).then(respond, error => respond({ ok: false, error: error.message }));
   return true;
 });
