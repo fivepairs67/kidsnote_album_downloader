@@ -1,4 +1,5 @@
-import { codeOf, groupFailures, serverOf, isDnsHost, kindName } from './diagnostics.js';
+import { explain, codeOf, groupFailures, serverOf, isDnsHost, kindName, mailDraft, supportAddress } from './diagnostics.js';
+import { showResultLinks } from './review.js';
 // MV3 service worker
 import { read, write, remove, list, fingerprint } from './ledger.js';
 import { validatePeriod } from './period.js';
@@ -67,9 +68,12 @@ function checkedAttachmentUrl(raw) {
 }
 
 async function selectionInfo(tabId, mode) {
-  const kind = mode === 'album' ? 'GET_ALBUM_API_INFO' : 'GET_REPORT_API_INFO';
-  const result = await chrome.tabs.sendMessage(tabId, { kind });
-  if (!result?.ok || !result.info?.baseUrl) throw new Error(result?.error || 'CONTENT_SCRIPT_NOT_READY');
+  const kind = mode === 'site' ? 'GET_KN_SELECTION'
+    : mode === 'album' ? 'GET_ALBUM_API_INFO' : 'GET_REPORT_API_INFO';
+  const result = await chrome.tabs.sendMessage(tabId, { kind }, {frameId:0});
+  if (!result?.ok || !result.info?.account || !result.info.childId || (mode !== 'site' && !result.info.baseUrl)) {
+    throw new Error(result?.error || 'CONTENT_SCRIPT_NOT_READY');
+  }
   return result.info;
 }
 
@@ -153,7 +157,10 @@ function videoSources(post, mode) {
 }
 
 function* postFiles(post, mode) {
-  yield { kind: 'text', name: 'text.txt', text: post.content || '' };
+  const text = post.content;
+  if (typeof text === 'string' && /[^\s\u200B-\u200D\u2060]/u.test(text)) {
+    yield { kind: 'text', name: 'text.txt', text };
+  }
   const number = index => String(index + 1).padStart(3, '0');
   for (const [index, image] of (post.attached_images || []).entries()) {
     const url = typeof image === 'string' ? image : pickBestImageUrl(image);
@@ -315,7 +322,7 @@ async function scan(run, info, scope) {
   for (let page = 1; page <= 5000; page++) {
     if (stopRequested) return;
     run.stage = 'list';
-    await reportProgress(run, '게시물 목록을 확인하고 있어요.');
+    await reportProgress(run, '게시물 목록 확인 중');
     const url = buildPagedApiUrl(mode, info, { pageToken, pageSize: 100, tz: 'Asia/Seoul' });
     const data = await fetchListPage(url, info.enrollmentId);
     // Pages can overlap when new posts arrive during a download.
@@ -373,9 +380,9 @@ function metrics(run, detail, phase) {
 }
 
 function reportProgress(run, detail) {
-  return chrome.storage.session.set({
-    progress: metrics(run, detail, 'running')
-  });
+  const progress = metrics(run, detail, 'running');
+  updatePanel(progress, detail);
+  return chrome.storage.session.set({progress});
 }
 
 async function runJob(message, context) {
@@ -388,10 +395,9 @@ async function runJob(message, context) {
   const filters = savedJob?.filters || { fromYm: message.filters?.fromYm ?? '', toYm: message.filters?.toYm ?? '' };
   validatePeriod(filters);
   await chrome.storage.session.set({ taskMode: mode });
-  const tab = await chrome.tabs.get(message.tabId);
-  if (new URL(tab.url || 'about:blank').origin !== 'https://www.kidsnote.com') {
-    throw new Error('OPEN_KIDSNOTE');
-  }
+  updatePanel({mode, phase:'running', operation:context.operation}, '키즈노트 연결 확인 중');
+  const tab = await checkedSite(message.tabId);
+  if (message.background || message.sourceMode === 'site') await activateSite(tab, message.sourceWindow);
   await ensurePageReady(message.tabId, mode, mode === 'album' ? 'PING_KN_DL' : 'PING_KN_DL_REPORT');
   if (stopRequested) return { phase: 'stopped', mode };
   context.stage = 'selection';
@@ -453,7 +459,9 @@ async function ensurePageReady(tabId, mode, pingKind) {
   // A forced reload can reset the selected child in the site's client-side state.
   if (inMode && await ping()) return false;
 
-  if (!inMode) {
+  if (tab.pendingUrl?.startsWith('https://www.kidsnote.com/service/' + mode) || (inMode && tab.status === 'loading')) {
+    // The chosen list is already loading. Wait for its content script below.
+  } else if (!inMode) {
     await chrome.tabs.update(tabId, { url: `https://www.kidsnote.com/service/${mode}` });
   } else {
     // Needed after installing/reloading the extension on an already-open tab.
@@ -469,8 +477,186 @@ async function ensurePageReady(tabId, mode, pingKind) {
 const commands = new Set(['START_DOWNLOAD_ALBUM', 'START_DOWNLOAD_REPORT', 'RESUME_DOWNLOAD', 'RETRY_FAILED']);
 
 
+// A toolbar popup loses focus on tab activation. Only an explicit Open action
+// may reopen it, once, while the requested list is still in the foreground.
+let lastOpen = 0;
+async function reopenAfterActivation(site, url, request, existing) {
+  if (!chrome.action.openPopup) return;
+  const started = Date.now();
+  const deadline = started + 8000;
+  let failures = 0;
+  let nextAttempt = started + 650;
+  while (Date.now() < deadline && lastOpen === request && !downloadRunning) {
+    await sleep(180);
+    const tab = await chrome.tabs.get(site.id);
+    if (!tab.active || tab.windowId !== site.windowId) return;
+    const address = tab.pendingUrl || tab.url;
+    if (!address || address === 'about:blank') continue;
+    if (address.split(/[?#]/)[0].replace(/\/$/,'') !== url) return;
+    const win = await chrome.windows.get(site.windowId);
+    if (!win.focused) return;
+    // An existing list can still be loading images. Only a new navigation
+    // needs to finish loading before the popup can reconnect.
+    if (tab.pendingUrl || (!existing && tab.status !== 'complete') || Date.now() < nextAttempt) continue;
+    const open = await chrome.runtime.getContexts({contextTypes:['POPUP']});
+    if (open.length || lastOpen !== request || downloadRunning || Date.now() >= deadline) return;
+    try {
+      await chrome.action.openPopup({windowId:site.windowId});
+      return;
+    } catch {
+      // Chrome may still be dismissing the old toolbar popup. Retry only
+      // rejected calls, never a popup the user has already seen and closed.
+      if (++failures >= 3) return;
+      nextAttempt = Date.now() + 350 * failures;
+    }
+  }
+}
+
+async function checkedSite(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!(tab.pendingUrl || tab.url)?.startsWith('https://www.kidsnote.com/')) throw new Error('OPEN_KIDSNOTE');
+  return tab;
+}
+
+async function activateSite(tab, sourceWindow) {
+  if (!tab.active) await chrome.tabs.update(tab.id, {active:true});
+  if (tab.windowId !== sourceWindow) await chrome.windows.update(tab.windowId, {focused:true});
+}
+
+async function downloadTarget(message) {
+  const tab = await checkedSite(message.tabId);
+  const path = new URL(tab.pendingUrl || tab.url).pathname;
+  if (tab.pendingUrl && tab.pendingUrl !== tab.url) throw new Error('OPEN_KIDSNOTE');
+  const list = path.match(/^\/service\/(album|report)(?:\/|$)/)?.[1];
+  if ((list || 'site') !== message.sourceMode) throw new Error('OPEN_KIDSNOTE');
+  const mode = message.mode === 'report' ? 'report' : 'album';
+  if (list === mode || (!message.background && list)) return tab.id;
+  // Do not overwrite a background page or an unsent form. Verify the same
+  // account, child and enrollment again in runJob before saving any files.
+  const url = 'https://www.kidsnote.com/service/' + mode;
+  const options = await chrome.tabs.query({windowId:tab.windowId, url:url+'*'});
+  const match = options.find(t => !t.discarded && !t.pendingUrl &&
+    t.url?.split(/[?#]/)[0].replace(/\/$/,'') === url);
+  if (match) return match.id;
+  return (await chrome.tabs.create({windowId:tab.windowId, url, active:false})).id;
+}
+
+async function openKidsnote({windowId, mode, existingId}) {
+  const request = ++lastOpen;
+  if (existingId) {
+    await activateSite(await checkedSite(existingId), windowId);
+    return {ok:true};
+  }
+  const url = 'https://www.kidsnote.com/service/' + (mode === 'report' ? 'report' : 'album');
+  const tabs = await chrome.tabs.query({windowId, url:url+'*'});
+  const matches = tabs.filter(t => (t.pendingUrl || t.url)?.split(/[?#]/)[0].replace(/\/$/,'') === url);
+  const site = matches.find(t => t.active) || matches[0];
+  const target = site ? await chrome.tabs.update(site.id, {active:true})
+    : await chrome.tabs.create({windowId, url, active:true});
+  // Closing the target tab during the transition cancels reopening.
+  void reopenAfterActivation(target, url, request, Boolean(site)).catch(() => {});
+  return {ok:true};
+}
+
+// Only aggregate, display-safe fields cross into the initiating page.
+let panel;
+function updatePanel(p, stage = '') {
+  if (!panel) return;
+  const {tabId, token} = panel;
+  const status = {
+    kind: 'KN_STATUS', token, seq: ++panel.seq, phase: p.phase, mode: p.mode,
+    retry: p.operation === 'retry', done: p.done || 0, total: p.total || 0,
+    saved: p.savedCount || 0, counts: p.saved, skipped: p.skipped || 0,
+    folder:Number.isInteger(p.lastId), review:showResultLinks(p), coffee:showResultLinks(p) && !!p.hasQR,
+    failures: p.failures || 0, stopping: stopRequested && p.phase === 'running',
+    detail: p.phase === 'error' ? explain(p.detail) : stage
+  };
+  panel.status = status;
+  void chrome.tabs.sendMessage(tabId, status, {frameId:0}).catch(() => {});
+}
+
+// MV3 can discard all worker globals between completion and the next click.
+// Keep only the tab and run identifier in session storage. The receiving page
+// ignores a late clear for any other run.
+async function clearPanel() {
+  const {panelTarget} = await chrome.storage.session.get('panelTarget');
+  const target = panelTarget || panel;
+  panel = null;
+  if (!target) return;
+  await chrome.tabs.sendMessage(target.tabId, {
+    kind:'KN_STATUS', token:target.token, seq:Number.MAX_SAFE_INTEGER, phase:'clear'
+  }, {frameId:0}).catch(() => {});
+}
+
+let resetting;
+async function resetResult() {
+  await clearPanel();
+  await Promise.all([chrome.storage.session.remove(['progress','panelTarget']), badge('')]);
+  return {ok:true};
+}
+
+// Some public packages omit the developer's QR. Check the local asset once
+// per worker lifetime; send the image only after an explicit click.
+let qrAvailable;
+function hasLocalQR() {
+  return qrAvailable ??= fetch(chrome.runtime.getURL('kakaopay-qr.png'))
+    .then(response => response.ok).catch(() => false);
+}
+
+// Resolve all identifiers from extension storage, never from page controls.
+async function resultAction(message, sender) {
+  const {panelTarget:target, progress:p, downloadRunning:active} =
+    await chrome.storage.session.get(['panelTarget','progress','downloadRunning']);
+  if (!target || !p || active || downloadRunning || resetting || p.phase === 'running' ||
+      target.token !== message.token || target.tabId !== sender.tab.id) return {ok:false};
+  const action = message.action;
+  if (action === 'folder' && Number.isInteger(p.lastId)) {
+    await chrome.downloads.show(p.lastId);
+    return {ok:true};
+  }
+  if (action === 'support') {
+    const groups = p.id && p.failures ? groupFailures(await list(['failed',p.id])) : [];
+    const draft = mailDraft(supportAddress, {
+      version:chrome.runtime.getManifest().version, os:(await chrome.runtime.getPlatformInfo()).os,
+      browser:Number(navigator.userAgent.match(/Chrome\/(\d+)/)?.[1]), mode:p.mode,
+      problem:p.phase === 'error' ? p.detail : null, stage:p.stage, run:p, groups
+    });
+    return {ok:true, draft, address:supportAddress};
+  }
+  if (action === 'retry' && p.id && p.failures > 0 && p.phase !== 'done') {
+    const tab = await checkedSite(target.tabId);
+    if (tab.pendingUrl || !tab.active || new URL(tab.url).pathname.replace(/\/$/,'') !== '/service/'+p.mode) return {ok:false};
+    const info = await selectionInfo(tab.id, p.mode);
+    const selection = await selectionKey(info);
+    const latest = await chrome.storage.session.get('panelTarget');
+    if (latest.panelTarget?.token !== target.token || downloadRunning || resetting) return {ok:false};
+    return handleMessage({kind:'RETRY_FAILED', jobId:p.id, mode:p.mode, tabId:tab.id,
+      sourceMode:p.mode, sourceWindow:tab.windowId, selection});
+  }
+  if (!showResultLinks(p)) return {ok:false};
+  if (action === 'review') {
+    await chrome.tabs.create({url:'https://chromewebstore.google.com/detail/kidsnote-album-downloader/nhbdlacdjcdfhblnhihklhembdefjppo/reviews'});
+    return {ok:true};
+  }
+  if (action === 'coffee' && p.hasQR) {
+    const response = await fetch(chrome.runtime.getURL('kakaopay-qr.png'));
+    if (!response.ok) return {ok:false};
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    let binary = '';
+    for (let i=0;i<bytes.length;i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));
+    return {ok:true, image:'data:image/png;base64,'+btoa(binary)};
+  }
+  return {ok:false};
+}
+
 async function handleMessage(message) {
   const kind = message.kind;
+  if (kind === 'RESET_RESULT') {
+    if (downloadRunning) throw new Error('이미 진행 중인 작업이 있습니다.');
+    resetting ??= resetResult().finally(() => { resetting = null; });
+    return resetting;
+  }
+  if (kind === 'OPEN_KIDSNOTE') return openKidsnote(message);
   if (kind === 'GET_JOBS') {
     const jobs = await pendingJobs();
     if (!downloadRunning) {
@@ -486,6 +672,12 @@ async function handleMessage(message) {
   if (kind === 'STOP_DOWNLOAD') {
     if (downloadRunning) {
       stopRequested = true;
+      if (panel?.status) {
+        const {status, tabId} = panel;
+        status.stopping = true;
+        status.seq = ++panel.seq;
+        void chrome.tabs.sendMessage(tabId, status, {frameId:0}).catch(() => {});
+      }
       await chrome.storage.session.set({ stopPending: true });
     }
     return { ok: true };
@@ -497,18 +689,27 @@ async function handleMessage(message) {
     return { ok: true, label: info.label, selection: await selectionKey(info) };
   }
   if (!commands.has(kind)) throw new Error('알 수 없는 요청입니다.');
+  if (resetting) await resetting;
+  if (downloadRunning) throw new Error('이미 진행 중인 작업이 있습니다.');
   if (kind.startsWith('START_')) validatePeriod(message.filters || {});
   downloadRunning = true;
   stopRequested = false;
+  ++lastOpen;
+  let panelTarget;
   try {
+    if (!message.selection) throw new Error('CHILD_SELECTION_REQUIRED');
+    message.tabId = await downloadTarget(message);
+    panelTarget = {tabId:message.tabId, token:crypto.randomUUID()};
+    await clearPanel();
     await chrome.storage.session.set({
-      downloadRunning: true, taskMode: kind === 'START_DOWNLOAD_REPORT' ? 'report' : 'album',
-      progress: null, activeSelection: '', stopPending: false
+      downloadRunning: true, taskMode: message.mode || (kind === 'START_DOWNLOAD_REPORT' ? 'report' : 'album'),
+      progress: null, panelTarget, activeSelection: '', stopPending: false
     });
   } catch (error) {
     downloadRunning = false;
     throw error;
   }
+  panel = {...panelTarget, seq:0};
   await badge('running');
   const context = {
     stage: 'setup',
@@ -520,16 +721,37 @@ async function handleMessage(message) {
       return {mode: taskMode, phase: 'error', operation: context.operation, stage: context.stage, detail: codeOf(error)};
     })
     .then(async progress => {
-      if (progress.phase === 'done') progress.completedAt = Date.now();
+      if (showResultLinks(progress)) progress.hasQR = await hasLocalQR();
       await badge(progress.phase);
       downloadRunning = false;
       await chrome.storage.session.set({progress, downloadRunning: false, activeSelection: '', stopPending: false});
+      if (panel?.token === panelTarget.token) {
+        updatePanel(progress);
+        panel = null;
+      }
     });
   return { ok: true };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('popup.html')) return;
+  if (sender.id !== chrome.runtime.id) return;
+  if (message?.kind === 'KN_RESULT_ACTION' && sender.tab && sender.frameId === 0 &&
+      /^https:\/\/www\.kidsnote\.com\/service\/(album|report)(?:[/?#]|$)/.test(sender.url || '')) {
+    resultAction(message,sender).then(respond,()=>respond({ok:false}));
+    return true;
+  }
+  if (sender.frameId === 0 && sender.tab?.id === panel?.tabId && panel &&
+      sender.url?.startsWith('https://www.kidsnote.com/service/')) {
+    if (message?.kind === 'KN_STATUS_READY' && downloadRunning) {
+      respond(panel.status);
+      return;
+    }
+    if (message?.kind === 'KN_STATUS_STOP' && message.token === panel.token && downloadRunning) {
+      handleMessage({kind:'STOP_DOWNLOAD'}).then(respond, () => respond({ok:false}));
+      return true;
+    }
+  }
+  if (sender.url !== chrome.runtime.getURL('popup.html')) return;
   handleMessage(message).then(respond, error => respond({ ok: false, error: error.message }));
   return true;
 });

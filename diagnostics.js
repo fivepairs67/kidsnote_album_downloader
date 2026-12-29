@@ -1,3 +1,4 @@
+export const supportAddress = 'fivepairs67@gmail.com';
 // Only these categories may enter a support draft, even for old ledger records.
 const kinds = { photos: '사진', videos: '동영상', files: '첨부파일', text: '본문' };
 export const kindName = key => Object.hasOwn(kinds, key) ? kinds[key] : '기타';
@@ -26,20 +27,20 @@ export function codeOf(error) {
 export function explain(error) {
   const c = codeOf(error);
   if (/CHILD_SELECTION|INVALID_SELECTION/.test(c)) return '키즈노트에서 자녀와 기관을 다시 선택해 주세요.';
-  if (/HTTP_40[13]|INVALID_JSON_RESPONSE|FORBIDDEN|UNAUTHORIZED/.test(c)) return '키즈노트에 다시 로그인하고 파일을 열 수 있는지 확인해 주세요.';
+  if (/HTTP_40[13]|INVALID_JSON_RESPONSE|FORBIDDEN|UNAUTHORIZED/.test(c)) return '키즈노트에 다시 로그인한 뒤 파일을 열어 보세요.';
   if (c === 'FILE_NO_SPACE') return '저장 공간을 확보한 뒤 다시 시도해 주세요.';
   if (c === 'FILE_ACCESS_DENIED') return '다운로드 폴더의 쓰기 권한을 확인해 주세요.';
-  if (/BLOCKED|SECURITY|VIRUS|CERT_PROBLEM/.test(c)) return '보안 검사로 저장이 중지됐어요. Chrome 다운로드 기록을 확인해 주세요.';
-  if (c === 'USER_CANCELED') return '파일 저장이 취소됐어요.';
+  if (/BLOCKED|SECURITY|VIRUS|CERT_PROBLEM/.test(c)) return '보안 검사로 저장이 중단됐습니다. Chrome 다운로드 기록을 확인하세요.';
+  if (c === 'USER_CANCELED') return '파일 저장을 취소했습니다.';
   if (/NETWORK|FAILED_TO_FETCH/.test(c)) return '인터넷 연결을 확인한 뒤 다시 시도해 주세요.';
-  if (/ATTACHMENT_URL/.test(c)) return '첨부 주소를 확인할 수 없어요. 문제가 계속되면 신고해 주세요.';
+  if (/ATTACHMENT_URL/.test(c)) return '첨부파일 주소를 확인할 수 없습니다. 문제가 계속되면 신고해 주세요.';
   if (/OPEN_KIDSNOTE|CONTENT_SCRIPT/.test(c)) return '키즈노트 탭을 새로고침하고 자녀를 선택해 주세요.';
-  if (/INVALID_FILENAME|NAME_TOO_LONG|FOLDER_CONFLICT/.test(c)) return '더 짧은 저장 폴더 이름을 사용해 주세요.';
-  if (/LIST_|INVALID_DATE/.test(c)) return '게시물 목록을 끝까지 읽지 못했어요. 기간을 줄여 다시 시도해 주세요.';
-  if (/HTTP_|SERVER_|DOWNLOAD_NOT_FOUND/.test(c)) return '서버에서 파일을 받지 못했어요. 잠시 후 다시 시도해 주세요.';
-  if (c === 'STORAGE_FAILED') return '저장 기록을 확인할 수 없어요. 브라우저 저장 공간을 확인해 주세요.';
-  if (c === 'SESSION_ENDED') return '이전 작업이 중단됐어요. 남은 작업을 확인해 주세요.';
-  return '저장에 문제가 생겼어요. 다시 시도하거나 문제를 신고해 주세요.';
+  if (/INVALID_FILENAME|NAME_TOO_LONG|FOLDER_CONFLICT/.test(c)) return '저장 폴더 이름을 줄여 보세요.';
+  if (/LIST_|INVALID_DATE/.test(c)) return '게시물 목록을 다 불러오지 못했습니다. 기간을 줄여 다시 시도해 주세요.';
+  if (/HTTP_|SERVER_|DOWNLOAD_NOT_FOUND/.test(c)) return '서버에서 파일을 받지 못했습니다. 잠시 후 다시 시도해 주세요.';
+  if (c === 'STORAGE_FAILED') return '저장 기록을 읽을 수 없습니다. Chrome 저장 공간을 확인하세요.';
+  if (c === 'SESSION_ENDED') return '이전 다운로드가 중단됐습니다. 남은 파일을 확인하세요.';
+  return '파일을 저장하지 못했습니다. 다시 시도해도 안 되면 문제를 신고해 주세요.';
 }
 
 // Revalidate on both storage and export. Never accept a path or arbitrary log

@@ -13,6 +13,7 @@
       <div id="person">선택한 자녀 확인 중</div>
     </div>
     <span id="connection">확인 중</span>
+    <button id="openKidsnote" hidden>키즈노트 열기<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></button>
   </header>
   <main>
     <div id="notice" role="alert" hidden></div>
@@ -23,8 +24,8 @@
       </div>
       <h2 id="periodTitle">다운로드 기간</h2>
       <div id="ranges" role="group" aria-labelledby="periodTitle">
-        <button id="all" aria-pressed="true">전체 기간</button>
-        <button id="year" aria-pressed="false">최근 1년</button>
+        <button id="all" aria-pressed="false">전체 기간</button>
+        <button id="year" aria-pressed="true">최근 1년</button>
         <button id="custom" aria-pressed="false">직접 선택</button>
       </div>
       <div id="months" hidden>
@@ -32,7 +33,7 @@
         <span>–</span>
         <input type="month" id="toYm" min="2000-01" max="2099-12" aria-label="종료 월">
       </div>
-      <p id="rangeHint" hidden></p>
+      <p id="rangeHint" aria-live="polite" hidden></p>
       <label for="root">저장 폴더</label>
       <div class="path">
         <svg viewBox="0 0 24 24"><path d="M3 7V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
@@ -45,6 +46,7 @@
     </section>
     <section id="result" hidden>
       <div class="headline">
+        <svg id="completeMark" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="m7.5 12 3 3 6-6"/></svg>
         <h2 id="phase" role="status"></h2><strong id="percent"></strong>
       </div>
       <progress id="bar" max="100" aria-label="다운로드 진행률"></progress>
@@ -57,7 +59,7 @@
         <div>본문<b id="text">0</b></div>
       </div>
       <p id="summary"></p>
-      <p id="background" hidden>팝업을 닫아도 계속 저장돼요. Chrome은 열어 두세요.</p>
+      <p id="background" hidden>키즈노트 페이지 하단에서 진행 상황을 확인할 수 있습니다.</p>
       <button id="stop" hidden>다운로드 중지</button>
     </section>
     <section id="tasks" hidden>
@@ -70,45 +72,40 @@
       </div>
     </section>
     <div class="actions" id="finished" hidden>
-      <button id="folder" class="primary" hidden>저장 폴더 열기</button>
+      <button id="folder" class="primary" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 18l2-7h17l-2 7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>저장 폴더 열기</button>
       <button id="again">새 다운로드</button>
     </div>
     <aside id="feedback" hidden>
-      <div id="invite" hidden>
-        <div class="headline"><p>원하시면 짧은 후기를 남겨 주세요.</p><button id="closeInvite" aria-label="리뷰 안내 닫기">×</button></div>
-      </div>
       <div class="links">
-        <a id="review" target="_blank" rel="noopener noreferrer" href="https://chromewebstore.google.com/detail/kidsnote-album-downloader/nhbdlacdjcdfhblnhihklhembdefjppo/reviews">리뷰 남기기 ↗</a>
+        <a id="review" title="새 탭에서 크롬 웹스토어 열기" aria-label="리뷰 남기기 (새 탭에서 크롬 웹스토어 열기)" target="_blank" rel="noopener noreferrer" href="https://chromewebstore.google.com/detail/kidsnote-album-downloader/nhbdlacdjcdfhblnhihklhembdefjppo/reviews">리뷰 남기기<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
         <button id="support" aria-haspopup="dialog">문제 신고</button>
-        <button id="copy" hidden>오류 정보 복사</button>
-        <button id="never" aria-label="리뷰 안내 다시 보지 않기" hidden>다시 보지 않기</button>
         <button id="coffee" aria-haspopup="dialog" aria-controls="coffeeDialog" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h13v5a6 6 0 0 1-6 6h-1a6 6 0 0 1-6-6zM17 10h1.5a3 3 0 0 1 0 6H17M7 3v2m4-3v3m4-2v2M3 22h16"/></svg>
-          커피 한 잔 선물하기
+          커피 한 잔
         </button>
       </div>
-      <p id="copyStatus" role="status"></p>
     </aside>
-    <dialog id="coffeeDialog" aria-labelledby="coffeeTitle" aria-describedby="coffeeHelp coffeeNote">
+    <dialog id="coffeeDialog" aria-labelledby="coffeeTitle" aria-describedby="coffeeNote">
       <div class="headline">
         <h2 id="coffeeTitle">개발자에게 커피 한 잔</h2>
         <button id="closeCoffee" aria-label="후원 안내 닫기" autofocus>×</button>
       </div>
-      <p id="coffeeHelp">아이의 하루를 오래 간직하고 싶어 만들었어요.</p>
       <img width="216" height="216" alt="다운로더 개발자 카카오페이 송금 QR 코드" draggable="false">
       <p id="coffeeNote">카카오페이 송금 QR</p>
     </dialog>
     <dialog id="draft" aria-labelledby="draftTitle">
-      <div class="headline"><h2 id="draftTitle">개발자에게 문제 신고</h2><button id="closeDraft" aria-label="신고 창 닫기">×</button></div>
+      <div class="headline"><h2 id="draftTitle">문제 신고</h2><button id="closeDraft" aria-label="신고 창 닫기">×</button></div>
       <div class="headline links"><p>받는 사람 <strong id="address"></strong></p>
-        <button id="togglePreview" aria-controls="diagnostic" hidden>전체 정보 보기</button>
+        <button id="copyAddress">주소 복사</button>
       </div>
+      <div class="links"><button id="togglePreview" aria-controls="diagnostic" hidden>전체 정보 보기</button></div>
       <textarea id="diagnostic" aria-label="신고 내용 미리보기" readonly></textarea>
-      <p>서버 도메인이 포함될 수 있어요. 메일 앱에서 내용을 확인하고 민감한 정보는 지운 뒤 직접 보내 주세요.</p>
-      <p id="mailHint" role="status">메일 앱이 열리지 않으면 내용을 복사해 보내세요.</p>
+      <p>보내기 전에 서버 주소 등 신고 내용을 확인하세요.</p>
+      <p>메일 앱이 열리지 않으면 주소와 내용을 복사해 평소 쓰는 메일에서 보내세요.</p>
+      <p id="mailHint" role="status"></p>
       <div class="actions">
         <button id="copyDraft">내용 복사</button>
-        <a id="mail" class="primary">메일 작성하기</a>
+        <a id="mail" class="primary">메일 앱 열기</a>
       </div>
     </dialog>
   </main>

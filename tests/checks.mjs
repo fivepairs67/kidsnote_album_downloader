@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {composeReport, mailDraft, serverOf, codeOf, groupFailures} from '../diagnostics.js';
-import {validatePeriod} from '../period.js';
-import {reviewState,nextInvite} from '../review.js';
+import {restorePeriod, validatePeriod, yearRange} from '../period.js';
+import {showResultLinks} from '../review.js';
 const read = file=>readFileSync(new URL('../'+file,import.meta.url),'utf8');
 const manifest=JSON.parse(read('manifest.json'));
 assert.deepEqual(manifest.permissions,['downloads','storage','tabs']);
@@ -10,6 +10,9 @@ assert.deepEqual(manifest.host_permissions,['https://www.kidsnote.com/*']);
 assert(!read('popup.html').includes('id="log"'));
 assert(!read('popup.js').includes('finalReport'));
 assert(!read('popup.js').includes('fetch('));
+for (const file of ['popup.html','popup.js','sw.js','diagnostics.js']) {
+  assert.doesNotMatch(read(file), /했어요|않아요|있어요|없어요|됐어요|할게요|드릴게요|돼요/);
+}
 assert.doesNotMatch(read('popup.html')+read('popup.js'),/qr\.kakaopay\.com|kakaopay:\/\//i);
 assert.doesNotMatch(read('popup.html'), /kakaopay-qr\.png/);
 for(const [,id] of read('popup.js').matchAll(/\$\('(\w+)'\)/g))assert(read('popup.html').includes('id="'+id+'"'),id);
@@ -77,29 +80,28 @@ assert.equal(codeOf('DOWNLOAD_INTERRUPTED:FILE_NO_SPACE'),'FILE_NO_SPACE');
 assert.equal(codeOf('HTTP_403'),'HTTP_403');
 assert.equal(codeOf('HTTP_403 '+secret),'UNKNOWN');
 assert.equal(codeOf('CHILD_SELECTION_REQUIRED: '+secret),'CHILD_SELECTION_REQUIRED');
+assert.equal(restorePeriod(), 'year');
+assert.equal(restorePeriod({mode:'report'}), 'year');
+for (const period of ['year','custom','all']) assert.equal(restorePeriod({period}),period);
+assert.equal(restorePeriod({filters:{fromYm:'2024-07'}}),'custom');
+assert.equal(restorePeriod({filters:{toYm:'2025-12'}}),'custom');
+assert.deepEqual(yearRange(new Date(2026,0,31)),{fromYm:'2025-02',toYm:'2026-01'});
+assert.deepEqual(yearRange(new Date(2026,11,1)),{fromYm:'2026-01',toYm:'2026-12'});
 assert.throws(()=>validatePeriod({fromYm:'2026-12',toYm:'2026-11'}));
 assert.throws(()=>validatePeriod({fromYm:'2026-00'}));
 validatePeriod({fromYm:'2026-01',toYm:'2026-12'});
-const week=604800000, start=1700000000000;
-const success=completedAt=>({phase:'done',savedCount:1,failures:0,completedAt});
-const idle=reviewState(undefined,start);
-for(const phase of ['running','stopped','partial','pending','error']){
-  assert.equal(nextInvite(idle,{...success(start),phase},start),null);
+const success={phase:'done',savedCount:1,failures:0};
+assert.equal(showResultLinks(success),true);
+for(const old of ['review','coffee','none'])assert(showResultLinks({...success,panelOffer:old}));
+for(const phase of ['running','partial','error','stopped','pending']){
+  assert.equal(showResultLinks({...success,phase}),false);
 }
-for(const changes of [{savedCount:0,skipped:3},{savedCount:0},{failures:1},{completedAt:undefined}]){
-  assert.equal(nextInvite(idle,{...success(start),...changes},start),null);
+assert(!showResultLinks({...success,failures:1}));
+assert(showResultLinks({...success,savedCount:0,skipped:4}));
+assert(showResultLinks({...success,savedCount:0,skipped:0}));
+assert(!showResultLinks(undefined));
+assert.doesNotMatch(read('popup.html'),/사용해 보니|다시 보지 않기|id="invite"/);
+for(const name of ['popup.js','content/status.js','sw.js','review.js']){
+  assert.doesNotMatch(read(name),/reviewChoice|coffeeShown|panelOffer|nextInvite/);
 }
-for(const old of ['never','opened']){
-  assert.equal(nextInvite(reviewState(old,start),success(start+week*10),start+week*10),null);
-}
-const first=nextInvite(idle,success(start),start);
-assert.deepEqual(first,{count:1,nextAt:start+week});
-for(const old of ['shown','closed'])assert.deepEqual(reviewState(old,start),first);
-assert.equal(nextInvite(first,success(start+week-1),start+week-1),null);
-assert.equal(nextInvite(first,success(start+week-1),start+week*2),null);
-const second=nextInvite(first,success(start+week),start+week);
-assert.deepEqual(second,{count:2,nextAt:start+week*2});
-const third=nextInvite(second,success(start+week*3),start+week*3);
-assert.deepEqual(third,{count:3,nextAt:start+week*4});
-assert.equal(nextInvite(third,success(start+week*5),start+week*5),null);
-console.log('Permission, popup, diagnostics, redaction, period and review schedule checks passed.');
+console.log('Permission, popup, diagnostics, redaction, period and completion link checks passed.');

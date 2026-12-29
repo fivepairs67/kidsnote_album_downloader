@@ -7,33 +7,45 @@
   --line: #e1e4ee;
   --primary: #5141ce;
   --light: #f1efff;
+  --muted: #f4f5fa;
+  --pressed: #37299f;
+  caret-color: var(--primary);
+  scrollbar-color: #abb0c7 var(--muted);
+  text-underline-offset: 3px;
   font: 13px/1.5 "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
   color: var(--ink);
 }
 body { font: inherit; width: 396px; word-break: keep-all; margin: 0; letter-spacing: -.25px; }
+::selection { color: var(--ink); background: #dcd8ff; }
+#openKidsnote { width: auto; flex: none; height: 34px; align-self: flex-start; margin-top: 4px; padding: 0 7px; font-size: 12px; color: var(--primary); background: var(--light); border: 0; gap: 2px; white-space: nowrap; border-radius: 8px; }
+#openKidsnote svg { width: 13px; height: 13px; stroke-width: 2; }
+body:has(#setup:not([hidden])) #openKidsnote { background: var(--primary); color: white; }
+body:has(#setup:not([hidden])) #openKidsnote:hover { background: var(--pressed); }
+#openKidsnote:hover { background: #e7e4ff; color: var(--primary); }
+body:has(#tasks:not([hidden])) #folder { background: white; color: var(--sub); border: 1px solid var(--line); }
+body:has(#tasks:not([hidden])) #folder:hover { background: var(--muted); }
 header, .headline, .path, .actions, #months, button, #connection {
   display: flex;
   align-items: center;
   gap: 7px;
 }
-header { border-bottom: 1px solid var(--line); padding: 18px 20px 16px; gap: 11px; }
+header { border-bottom: 1px solid var(--line); padding: 16px 20px; gap: 9px; }
 .identity { flex: 1; min-width: 0; font-size: 13px; }
 h1, h2, p { margin: 0; }
-h1 { font-size: 16px; letter-spacing: -.6px; }
+h1 { font-size: 18px; letter-spacing: -.6px; line-height: 1.35; }
 #person { font-size: 12px; color: var(--sub); margin-top: 1px; overflow-wrap: anywhere; }
 #connection {
-  border-radius: 20px;
-  padding: 4px 9px;
-  font-size: 11px;
-  font-weight: 700;
-  background: #f2f4f9;
+  padding: 4px;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--sub);
   white-space: nowrap;
 }
 #connection::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
-#connection.online { color: #047258; background: #e3f8ef; }
-#connection.offline { color: #9b4905; background: #fff2de; }
-main { padding: 16px 20px 18px; }
+#connection.online { color: #047258; }
+#connection.offline { color: #9b4905; }
+main { padding: 20px; }
+body:has(#setup:not([hidden])) main { padding-top: 4px; }
 button, input, select { font: inherit; color: inherit; min-width: 0; letter-spacing: inherit; }
 button, select, input[type="month"], .path {
   border-radius: 10px;
@@ -47,20 +59,23 @@ button {
   width: 100%;
   color: #444e66;
   cursor: pointer;
-  transition: background .14s;
   font-size: 13px;
 }
-button:hover { background: #f7f7fc; }
-button:disabled { opacity: .55; cursor: default; }
-:focus-visible, .path:focus-within { outline: 2px solid #8574fa; outline-offset: 2px; }
+button:hover { background: var(--muted); }
+button:disabled { cursor: default; }
+button.primary:disabled, #tasks button:disabled { background: #eceef4; border-color: transparent; color: #5a6279; }
+button:enabled:active { filter: brightness(.94); }
+:focus-visible, .path:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
 svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; fill: none; flex: none; }
 #modes, #ranges, .stats { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
-#modes { background: #f1f2f7; padding: 4px; border-radius: 12px; }
-#modes button { border: 0; background: transparent; height: 36px; color: var(--sub); font-size: 14px; }
-#modes [aria-pressed="true"] { background: white; color: var(--primary); box-shadow: 0 1px 4px #1c20401c; }
+#modes { gap: 0; border-bottom: 1px solid var(--line); }
+#modes button { border: 0; border-radius: 0; height: 46px; color: var(--sub); font-size: 14px; position: relative; }
+#modes [aria-pressed="true"] { color: var(--primary); font-weight: 700; }
+#modes [aria-pressed="true"]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 3px; background: currentColor; }
 #ranges { grid-template-columns: repeat(3,minmax(0,1fr)); }
-#ranges button { height: 36px; font-size: 12.5px; }
-#ranges [aria-pressed="true"] { border-color: #8673ef; color: #4735c4; background: var(--light); }
+#ranges button { height: 38px; font-size: 13px; font-weight: 500; border-radius: 8px; }
+#ranges [aria-pressed="true"] { border-color: var(--primary); color: var(--pressed); background: var(--light); font-weight: 700; }
+#ranges [aria-pressed="true"]::before { content: ""; width: 9px; height: 5px; border: solid currentColor; border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
 label, #periodTitle { display: block; font-weight: 700; margin: 18px 0 8px; font-size: 13px; }
 #months { margin-top: 9px; }
 #months input { flex: 1; padding: 5px 8px; width: 0; font-size: 13px; }
@@ -75,7 +90,10 @@ label, #periodTitle { display: block; font-weight: 700; margin: 18px 0 8px; font
 #notice { margin-bottom: 12px; }
 h2 { font-size: 14px; }
 .headline { justify-content: space-between; }
-#phase { font-size: 16px; }
+#phase { font-size: 17px; flex: 1; letter-spacing: -.4px; }
+#completeMark { display: none; }
+#result[data-phase="done"] #completeMark { display: block; width: 22px; height: 22px; color: var(--tint); }
+#percent { font-variant-numeric: tabular-nums; }
 #result { --tint: var(--primary); }
 #result[data-phase="done"] { --tint: #08775a; }
 #result[data-phase="partial"], #result[data-phase="stopped"], #result[data-phase="pending"] { --tint: #a25208; }
@@ -83,7 +101,7 @@ h2 { font-size: 14px; }
 #phase, #percent { color: var(--tint); }
 progress { display: block; width: 100%; height: 7px; margin-top: 12px; accent-color: var(--tint); border-radius: 8px; overflow: hidden; }
 #detail { min-height: 18px; overflow-wrap: anywhere; }
-.stats { grid-template-columns: repeat(4,minmax(0,1fr)); padding: 12px 0; border-radius: 12px; background: #f6f7fb; text-align: center; margin-top: 14px; color: var(--sub); font-size: 12px; }
+.stats { grid-template-columns: repeat(4,minmax(0,1fr)); padding: 13px 10px; border-radius: 10px; background: var(--muted); text-align: center; margin-top: 16px; color: var(--sub); font-size: 12px; gap: 0; }
 .stats div + div { border-left: 1px solid var(--line); }
 .stats b { display: block; font-size: 18px; color: var(--ink); font-variant-numeric: tabular-nums; }
 #stop { color: #b32638; background: #fff4f5; border-color: #f1c1c8; margin-top: 14px; }
@@ -93,18 +111,21 @@ select { width: 100%; margin-top: 8px; padding: 0 6px; height: 36px; font-size: 
 h1 small { font-size: 10px; font-weight: 500; color: var(--sub); letter-spacing: 0; }
 #counted, #background, #feedback p, dialog p { font-size: 12px; color: var(--sub); }
 #counted:not(:empty) { margin-top: 3px; }
+#result[data-phase="done"] :is(#detail,#counted:not(:empty)) { display: inline-block; margin-top: 7px; font-size: 13px; }
+#result[data-phase="done"] #counted:not(:empty)::before { content: "·"; margin: 0 5px 0 1px; }
 #background { margin-top: 12px; text-align: center; }
 #finished { margin-top: 14px; }
 #feedback { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
-#invite { margin-bottom: 3px; }
-#closeInvite, #closeDraft, #closeCoffee { width: 26px; height: 26px; border: 0; font-size: 20px; font-weight: 400; }
-.links { display: flex; align-items: center; gap: 14px; }
+#closeDraft, #closeCoffee { width: 26px; height: 26px; border: 0; font-size: 20px; font-weight: 400; }
+.links { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
+#review { display: inline-flex; align-items: center; gap: 2px; }
+#review svg { width: 13px; height: 13px; }
 .links :is(a,button) { width: auto; padding: 3px 0; height: auto; border: 0; font-size: 12px; color: var(--primary); font-weight: 650; text-decoration: none; }
 .links :is(a,button):hover { text-decoration: underline; }
 #feedback .links :is(a,button) { color: var(--sub); font-weight: 500; }
 #feedback .links :is(a,button):hover { color: var(--primary); }
-.links #never { margin-left: auto; }
-#copyStatus:not(:empty) { margin-top: 4px; }
+#feedback .links { justify-content: space-between; }
+#feedback .links #review[hidden] + #support { margin-left: auto; }
 body:has(#draft[open]) { min-height: 528px; }
 dialog { width: 362px; color: var(--ink); border: 0; border-radius: 16px; padding: 16px; box-shadow: 0 6px 32px #141b4426; }
 dialog::backdrop { background: #141b445c; }
@@ -112,7 +133,9 @@ dialog p { margin: 6px 0; }
 dialog textarea { width: 100%; height: 248px; padding: 10px; line-height: 1.6; background: #f6f7fb; color: var(--ink); border-radius: 8px; border: 1px solid var(--line); resize: none; font: 12px/1.6 system-ui, sans-serif; overflow-wrap: anywhere; }
 #mail { display: grid; place-items: center; width: 100%; border-radius: 10px; font-weight: 650; height: 40px; text-decoration: none; }
 #mailHint { color: var(--primary); }
-.links #coffee { margin-left: auto; gap: 4px; background: transparent; }
+#mailHint:empty, #draft .links:has(#togglePreview[hidden]) { display: none; }
+#address { user-select: text; }
+.links #coffee { gap: 4px; background: transparent; }
 #coffee svg { width: 14px; height: 14px; }
 #coffeeDialog { width: 300px; text-align: center; padding: 14px 16px; }
 #coffeeDialog img { display: block; margin: 8px auto; max-width: 100%; height: auto; }
@@ -120,7 +143,7 @@ dialog textarea { width: 100%; height: 248px; padding: 10px; line-height: 1.6; b
 #problem { white-space: pre-line; }
 body:has(#tasks:not([hidden])) :is(#feedback,#finished,#tasks,.stats) { margin-top: 9px; }
 body:has(#tasks:not([hidden])) :is(#tasks,#feedback) { padding-top: 8px; }
-body:has(#tasks:not([hidden])) .stats { padding: 7px 0; }
+body:has(#tasks:not([hidden])) .stats { padding-block: 8px; }
 body:has(#setup:not([hidden])):has(#tasks:not([hidden])) #problem { padding: 6px 8px; font-size: 12px; }
 body:has(#setup:not([hidden])):has(#tasks:not([hidden])) main { padding-block: 10px; }
 body:has(#setup:not([hidden])):has(#tasks:not([hidden])) :is(#periodTitle, label, #start, #tasks) { margin-top: 10px; }

@@ -107,25 +107,6 @@ globalThis.KidsnoteApi = (() => {
       return null;
     }
 
-    // Display only labels from the selected account and enrollment.
-    function displayName(account, info) {
-      const child = selection.children(account).find(entry => selection.id(entry?.id) === info.childId);
-      if (!child) return '';
-      const registrations = Array.isArray(child.enrollment) ? child.enrollment : [];
-      const matches = registrations.filter(row => {
-        if (selection.id(row?.child) !== info.childId) return false;
-        if (info.enrollmentId != null) return selection.id(row.id) === info.enrollmentId;
-        const { center, class: classId } = info.defaultQuery || {};
-        return (!center || selection.id(row.center_id) === center)
-          && (!classId || selection.id(row.belong_to_class) === classId);
-      });
-      const row = matches.length === 1 ? matches[0] : null;
-      const name = child.name || child.child_name || child.full_name;
-      const center = info.enrollmentId === '-1' ? '추억보기'
-        : row?.center_name || row?.center?.name || row?.belong_to_center?.name;
-      return [name, center].filter(value => typeof value === 'string' && value.trim()).join(' · ');
-    }
-
     async function getInfo() {
       const account = await fetchJson('https://www.kidsnote.com/api/v1/me/info/');
       if (!account.ok) throw new Error(account.error || `HTTP_${account.status}`);
@@ -138,7 +119,7 @@ globalThis.KidsnoteApi = (() => {
         const info = candidate(account.json);
         if (!info) throw new Error('CHILD_SELECTION_REQUIRED: 선택한 자녀를 확인하지 못했습니다. 키즈노트 앨범/알림장 화면에서 대상 자녀와 기관을 다시 선택한 뒤 준비/연결하세요.');
         const accountId = account.json?.user?.id ?? account.json?.user?.username ?? null;
-        const label = displayName(account.json, info);
+        const label = selection.displayName(account.json, info);
         if (info.sampleUrl) return { ...info, account: accountId, label };
         const probe = await fetchJson(`${info.baseUrl}?page_size=1&tz=Asia%2FSeoul&child=${info.childId}`, info.enrollmentId);
         // If selection changed while probing, resolve it again before freezing the run.

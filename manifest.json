@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Kidsnote Album Downloader",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "minimum_chrome_version": "110",
-  "description": "키즈노트 앨범/알림장의 사진, 동영상, 본문을 날짜-제목 폴더로 다운로드합니다.",
+  "description": "키즈노트 앨범과 알림장의 사진, 동영상, 첨부파일, 본문을 게시물별로 정리해 저장합니다.",
   "action": {
     "default_title": "Kidsnote Downloader",
     "default_icon": {
@@ -32,12 +32,22 @@
   },
   "content_scripts": [
     {
+      "matches": ["https://www.kidsnote.com/*"],
+      "exclude_matches": [
+        "https://www.kidsnote.com/service/album*",
+        "https://www.kidsnote.com/service/report*"
+      ],
+      "js": ["content/selection.js", "content/connection.js"],
+      "run_at": "document_idle"
+    },
+    {
       "matches": [
         "https://www.kidsnote.com/service/album*"
       ],
       "js": [
         "content/selection.js",
         "content/api_client.js",
+        "content/status.js",
         "content/album_list.js"
       ],
       "run_at": "document_idle"
@@ -49,6 +59,7 @@
       "js": [
         "content/selection.js",
         "content/api_client.js",
+        "content/status.js",
         "content/report_list.js"
       ],
       "run_at": "document_idle"

@@ -2,6 +2,8 @@
 const assert=require('node:assert/strict');
 const path=require('node:path'),fs=require('node:fs');
 let who=12, broken=true, scenario='normal';
+let releaseFourth;
+const fourthPost=new Promise(resolve=>{releaseFourth=resolve});
 const requests=[], files=[];
 const url=name=>'https://dn.kidsnote.net/'+name+'?signature=test';
 function entry(n,report=false) {
@@ -27,7 +29,9 @@ function serve({u,json,req,res}){
   files.push(u.pathname);
   res.setHeader('Cache-Control','no-store');
   if(broken&&u.pathname==='/5.jpg'){res.writeHead(403);return res.end()}
-  res.setHeader('Content-Type','application/octet-stream');res.end('test media');
+  res.setHeader('Content-Type','application/octet-stream');
+  if(u.pathname==='/3.jpg')return fourthPost.then(()=>res.end('test media'));
+  res.end('test media');
 }
 async function run({site,sw,open,click,check,getPage}){
   const dir=path.join(__dirname,'output','store-src');
@@ -42,9 +46,15 @@ async function run({site,sw,open,click,check,getPage}){
     await page.screenshot({path:path.join(dir,name+'.png'),clip:{x:0,y:0,width:396,height}});
   };
   const progress=()=>sw.evaluate(async()=>(await chrome.storage.session.get('progress')).progress);
+  const panelShot=async(name,phase)=>{
+    const card=site.locator('aside[aria-label="키즈노트 다운로더"] section.'+phase);
+    await card.waitFor({state:'visible',timeout:8000});
+    await site.mouse.move(0,0);
+    await card.screenshot({path:path.join(dir,'panel-'+name+'.png')});
+  };
   await sw.evaluate(()=>chrome.storage.local.set({downloadForm:{mode:'album'},reviewChoice:'closed'}));
   await select(12);let page=await reopen();
-  assert.equal(await sw.evaluate(async()=>(await chrome.storage.local.get('reviewChoice')).reviewChoice.count),1);
+  assert.equal(await sw.evaluate(async()=>(await chrome.storage.local.get('reviewChoice')).reviewChoice),'closed');
   await sw.evaluate(()=>chrome.storage.local.remove('reviewChoice'));
   assert.match(await page.innerText('#person'),/봄이 · 새싹어린이집/);
   await shot('album');
@@ -58,7 +68,12 @@ async function run({site,sw,open,click,check,getPage}){
   await select(12);page=await reopen();await click('again');
   await click('start');await check('running');
   await page.waitForFunction(()=>document.querySelector('#percent').textContent==='50%');
-  await shot('running');await check('partial');await page.waitForSelector('#retry:visible');await shot('retry');
+  try{
+    await shot('running');
+    await panelShot('running','running');
+  }finally{releaseFourth()}
+  await check('partial');await page.waitForSelector('#retry:visible');await shot('retry');
+  await panelShot('retry','partial');
   assert.equal((await progress()).failures,1);
   assert(requests.every(([s,t,h])=>s.includes('children/12/')&&h==='32'));
   const before=files.length;
@@ -74,7 +89,11 @@ async function run({site,sw,open,click,check,getPage}){
   assert.doesNotMatch(draft,/SERVER_FORBIDDEN|dn\.kidsnote\.net/,'Old album failure in new report draft');
   assert.match(draft,/알림장/);await click('closeDraft');
   assert(!await page.isVisible('#tasks'));
-  await click('closeInvite');await shot('done');
+  assert(await page.isVisible('#review'));
+  assert.equal(await page.isVisible('#coffee'),!!(await page.locator('#coffeeDialog img[src]').count()));
+  assert.equal(await page.locator('#invite').count(),0);
+  await shot('done');
+  await panelShot('done','done');
   await click('again');await page.waitForSelector('#retry:visible');
   const mark=files.length;
   await click('retry');await check('done');

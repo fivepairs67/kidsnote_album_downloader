@@ -40,5 +40,24 @@ globalThis.KidsnoteSelection = (() => {
     return child ? forChild(child, row.roleId) : null;
   }
 
-  return { id, children, readState, stateKey, forChild, fromSavedState };
+  // Display only labels from the selected account and enrollment.
+  function displayName(account, info) {
+    const child = children(account).find(entry => id(entry?.id) === info.childId);
+    if (!child) return '';
+    const registrations = Array.isArray(child.enrollment) ? child.enrollment : [];
+    const matches = registrations.filter(row => {
+      if (id(row?.child) !== info.childId) return false;
+      if (info.enrollmentId != null) return id(row.id) === info.enrollmentId;
+      const { center, class: classId } = info.defaultQuery || {};
+      return (!center || id(row.center_id) === center)
+        && (!classId || id(row.belong_to_class) === classId);
+    });
+    const row = matches.length === 1 ? matches[0] : null;
+    const name = child.name || child.child_name || child.full_name;
+    const center = info.enrollmentId === '-1' ? '추억보기'
+      : row?.center_name || row?.center?.name || row?.belong_to_center?.name;
+    return [name, center].filter(value => typeof value === 'string' && value.trim()).join(' · ');
+  }
+
+  return { id, children, readState, stateKey, forChild, fromSavedState, displayName };
 })();
